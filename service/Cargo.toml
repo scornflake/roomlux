@@ -5,7 +5,7 @@ edition = "2021"
 description = "Dim a laptop screen to suit the light around it, from its own light sensor or a Home Assistant lux sensor, optionally only in one room."
 license = "MIT"
 repository = "https://github.com/scornflake/roomlux"
-readme = "README.md"
+readme = "../README.md"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

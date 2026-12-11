@@ -69,14 +69,18 @@ If your laptop has its own sensor, skip the Home Assistant parts and feel smug.
 ## Install
 
 ```bash
-git clone https://github.com/scornflake/roomlux
-cd roomlux
-./install.sh
+omarchy plugin add https://github.com/scornflake/roomlux --enable
+~/.config/omarchy/plugins/scornflake.roomlux/install.sh
 ```
 
-This builds roomlux into `~/.local/bin`, starts it as a systemd user service, and puts
-a light bulb on the bar. Run it again after pulling changes; it restarts the Omarchy
-shell to load the new widget.
+The first line puts the light bulb on the bar. The second builds the roomlux service
+(it's Rust, so give it a minute), installs it into `~/.local/bin` and starts it as a
+systemd user service. The bulb is only the front end: nothing dims until the service
+runs.
+
+To update, run `omarchy plugin update scornflake.roomlux`, then `install.sh` again to
+rebuild the service. If you'd rather not use the plugin manager, clone the repo
+anywhere and run `./install.sh` from it; that copies the widget into place as well.
 
 ## Setting it up
 
@@ -148,7 +152,8 @@ Saved in `~/.config/roomlux/config.json`; the Home Assistant token is in
 systemctl --user disable --now roomlux
 rm ~/.local/bin/roomlux ~/.config/systemd/user/roomlux.service
 omarchy plugin disable scornflake.roomlux
-rm -r ~/.config/omarchy/plugins/scornflake.roomlux ~/.config/roomlux
+rm -rf ~/.config/omarchy/plugins/scornflake.roomlux ~/.config/roomlux \
+  ~/.cache/roomlux ~/.local/state/roomlux
 ```
 
 ## Licence

@@ -92,7 +92,7 @@
   "idle.fadeOut": "Fade out",
   "idle.fadeBack": "Fade back",
   "idle.hint": "Omarchy's stay-awake toggle, and apps that keep the screen on (like a playing video), hold this off. The screensaver and lock are in Omarchy's settings.",
-  "notRunning": "The roomlux service isn't running. Start it with: systemctl --user start roomlux",
+  "notRunning": "The roomlux service isn't running. If you haven't installed it yet, run ~/.config/omarchy/plugins/scornflake.roomlux/install.sh. Otherwise start it with: systemctl --user start roomlux",
   "tooltip.active": "Room light: %1 lx, screen at %2",
   "tooltip.away": "Room light: not in the room",
   "tooltip.off": "Room light: off",

@@ -1,6 +1,6 @@
 # Setting up roomlux
 
-After `./install.sh` there's a light bulb on the Omarchy bar, with the screen's
+After [installing it](README.md#install) there's a light bulb on the Omarchy bar, with the screen's
 brightness next to it.
 
 ![The bulb on the bar](images/bar.png)

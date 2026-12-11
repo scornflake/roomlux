@@ -30,6 +30,23 @@ It's a small Rust service (about 2 MB, a few MB of memory) with a bar widget for
 [Omarchy](https://omarchy.org). Everything is set from the widget; there's no config
 file to edit.
 
+## Quick start
+
+1. **Install it:**
+
+   ```bash
+   omarchy plugin add https://github.com/scornflake/roomlux --enable
+   ~/.config/omarchy/plugins/scornflake.roomlux/install.sh
+   ```
+
+2. **Set it up:** click the light bulb in the bar, then the gear. Under **Levels**,
+   press **This is dark** when the room is dark and **This is bright** when it's
+   bright.
+3. **Choose your brightnesses** on the card: the screen in the light and in the dark.
+
+Or let [the manual](MANUAL.md) walk you through it, with pictures. It covers every
+setting, and Home Assistant if your laptop has no light sensor.
+
 ## Built on Omarchy
 
 roomlux tries to rely only on what Omarchy 4.6 already ships:
@@ -66,14 +83,10 @@ If your laptop has its own sensor, skip the Home Assistant parts and feel smug.
   (`rustup`) to build it
 - Omarchy 4.6 or later, for the widget and the idle dim
 
-## Install
+## Installing and updating
 
-```bash
-omarchy plugin add https://github.com/scornflake/roomlux --enable
-~/.config/omarchy/plugins/scornflake.roomlux/install.sh
-```
-
-The first line puts the light bulb on the bar. The second builds the roomlux service
+The [quick start](#quick-start) installs it in two commands. The first puts the light
+bulb on the bar. The second builds the roomlux service
 (it's Rust, so give it a minute), installs it into `~/.local/bin` and starts it as a
 systemd user service. The bulb is only the front end: nothing dims until the service
 runs.

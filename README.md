@@ -1,7 +1,8 @@
 # roomlux
 
-Dims a laptop screen to suit the light around it. In a dim room the screen can only
-go so bright; as the room gets lighter, the limit lifts.
+Dims a laptop screen to suit the light around it. You choose how bright the screen
+should be in the light and in the dark, and roomlux moves it between the two as the
+room's light changes.
 
 The light level comes from the laptop's own ambient light sensor. Laptops without
 one can use any lux sensor in Home Assistant instead. Since that sensor sits in one
@@ -24,8 +25,7 @@ It's a small Rust service (about 1 MB, 4–5 MB of memory) that wakes once a sec
 - NetworkManager (`nmcli`), for the room check
 - systemd user services
 - Rust (`rustup`) to build it
-- Optional: Omarchy for the bar widget (which also does the idle dim); without
-  Omarchy, hypridle for the idle dim
+- Optional: Omarchy 4.6 or later for the bar widget, which also does the idle dim
 
 ## Install
 
@@ -37,7 +37,7 @@ cd roomlux
 
 `install.sh` builds roomlux, installs it to `~/.local/bin/roomlux`, sets up and starts
 a systemd user service, and puts the widget on the Omarchy bar. Run it again after
-pulling changes.
+pulling changes; it restarts the Omarchy shell so the new widget code is loaded.
 
 ## Setting it up
 
@@ -46,8 +46,9 @@ Click the light bulb in the bar. The card has what you need day to day:
 - **Dim to the light**: on or off (right-clicking the bulb does the same)
 - the light right now, on a meter from dark to bright
 - whether the laptop is in the room, when the room check is on
-- the **brightness limit** that light sets, and **your level**
-- **Strength** and **Screen in the dark**, the two you'll want to adjust
+- the **screen** brightness right now
+- **Screen in the light** and **Screen in the dark**, the two ends of its range, and
+  **Fade time**, how long the screen takes to move when the light changes
 
 Everything you set up once is behind the gear button, in four tabs. Escape or the
 back arrow returns to the card.
@@ -86,14 +87,13 @@ a row it takes to count as having entered or left.
 ### Levels
 
 - **This is dark** and **This is bright** take the light right now as your dark and
-  bright levels. In the dark the screen is limited to **Screen in the dark**; at the
-  bright level and above there's no limit; in between it rises smoothly (on a log
-  scale, as eyes judge light by ratios).
-- **Fade** is how long each change takes; **Average the light over** smooths out a
-  passing shadow; **Ignore changes smaller than** stops the screen creeping.
-
-**Strength**, on the main card, scales the dimming: 0% turns it off, 100% is as
-calibrated, 200% dims twice as much.
+  bright levels. At the dark level and below the screen is at **Screen in the dark**;
+  at the bright level and above, **Screen in the light**; in between it moves smoothly
+  (on a log scale, as eyes judge light by ratios).
+- **Average the light over** smooths out flicker and passing clouds; **Ignore changes
+  smaller than** stops the screen creeping.
+- **Show the screen's level** puts the brightness next to the bulb in the bar. Turn
+  it off for just the bulb.
 
 ### Idle
 
@@ -104,7 +104,8 @@ hold it off. The screensaver and lock are separate, in Omarchy's own settings.
 
 ### Without Omarchy
 
-Everything in the card has a command:
+Everything in the card has a command. The idle dim needs the Omarchy widget, which is
+what watches for idle.
 
 ```bash
 roomlux als                              # lists the laptop's light sensors
@@ -124,28 +125,20 @@ roomlux set idle_after 300               # see Settings below for the rest
 
 ## How brightness is decided
 
-- **Your level** is whatever you last set with the brightness keys or slider.
-- **The limit** comes from the light, as calibrated above.
-- The screen shows the lower of the two. Away from the room (with the room check
-  on), or when turned off, it shows your level.
-- Going above the limit yourself is respected until the limit moves by 10 points
-  or you leave the room.
-- Light readings are smoothed over `lux_smoothing_seconds`, so a passing shadow
-  doesn't move the screen.
-
-## Idle dim without Omarchy
-
-On Omarchy the bar widget watches for idle itself, using `idle_after`. Elsewhere,
-hypridle can tell roomlux when you're idle:
-
-```bash
-cp contrib/hypridle.conf ~/.config/hypr/hypridle.conf   # then start hypridle with your session
-```
-
-If you already have a hypridle config, add only the `listener` block, and remove any
-other listener that dims the screen. hypridle's own `timeout` decides when, so
-`idle_after` doesn't apply; `idle_dim` and the levels and fades do. Don't use this
-alongside the Omarchy widget, or both will be timing the idle dim.
+- The light sets the screen between **Screen in the dark** and **Screen in the
+  light**, as calibrated above.
+- Away from the room (with the room check on), turned off, or with no light reading,
+  the screen sits at **Screen in the light**.
+- Screen in the light starts at the brightness the screen had when roomlux was
+  installed, so it keeps the level you'd already chosen.
+- Setting the brightness yourself (the brightness keys, or Omarchy's display slider)
+  is held until the light moves the screen's level by 10 points, or you change a
+  setting in the card. Omarchy's display slider shows the screen as it is now,
+  including roomlux's dimming.
+- A light switched on or off (the light changing 3× or more, on two readings in a
+  row) is followed within seconds. Everything else is averaged on a log scale over
+  `lux_smoothing_seconds`, so flicker or a passing cloud doesn't move the screen, and
+  it dims as quickly as it brightens.
 
 ## Commands
 
@@ -160,7 +153,7 @@ roomlux sensors                   list Home Assistant light sensors (JSON)
 roomlux als                       list the laptop's light sensors (JSON)
 roomlux wifi                      list nearby access points (JSON)
 roomlux live                      update quickly for 30 s (the card does this while open)
-roomlux idle | active             sent by the widget (or hypridle) when you go idle and come back
+roomlux idle | active             sent by the widget when you step away and come back
 ```
 
 ## Settings
@@ -180,13 +173,14 @@ within a second of a hand edit.
 | `room_ap` | none | address (BSSID) of the room's access point |
 | `room_signal` | `60` | signal (0–100) from which the laptop counts as in the room |
 | `dark_lux` | `10` | at or below this the room is dark |
-| `bright_lux` | `1000` | at or above this the room is bright: no limit |
-| `min_brightness` | `10` | the limit in the dark, in percent |
-| `strength` | `1.0` | 0 to 2; how hard it dims |
+| `bright_lux` | `1000` | at or above this the room is bright |
+| `min_brightness` | `10` | screen brightness in the dark, in percent |
+| `max_brightness` | the screen's brightness at install | screen brightness in the light, in percent |
 | `fade_seconds` | `5` | fade time for light changes |
-| `lux_smoothing_seconds` | `30` | light is averaged over about this long |
+| `show_level` | `true` | show the screen's level next to the bulb in the bar |
+| `lux_smoothing_seconds` | `30` | gradual light changes are averaged over about this long |
 | `idle_dim` | `true` | dim when idle |
-| `idle_after` | `120` | seconds without input before dimming (15–3600; widget only) |
+| `idle_after` | `120` | seconds without input before dimming (15–3600) |
 | `idle_level` | `10` | brightness percent when idle |
 | `idle_fade_seconds` | `2` | fade into idle |
 | `wake_fade_seconds` | `0.4` | fade back from idle |
@@ -205,7 +199,7 @@ within a second of a hand edit.
 | `$XDG_RUNTIME_DIR/roomlux.json` | live status, read by the widget |
 | `src/main.rs` | the whole service |
 | `widget/scornflake.roomlux/` | Omarchy bar widget: `BarWidget.qml` (bar, state and idle watch), `Panel.qml`, `Card.qml` (day-to-day), `SettingsView.qml` (the gear tabs), and small parts (`Meter.qml`, `SettingSlider.qml`, `InfoRow.qml`, `Card*.qml`) |
-| `contrib/` | systemd service, and a hypridle config for use without Omarchy |
+| `contrib/` | systemd service |
 
 Logs: `journalctl --user -u roomlux`.
 
@@ -217,8 +211,6 @@ rm ~/.local/bin/roomlux ~/.config/systemd/user/roomlux.service
 omarchy plugin remove scornflake.roomlux
 rm -r ~/.config/roomlux          # settings and token
 ```
-
-Remove the `roomlux` listener from `~/.config/hypr/hypridle.conf` if you added it.
 
 ## Licence
 

@@ -25,6 +25,7 @@ Column {
   function val(key, fallback) { return w ? w.val(key, fallback) : fallback }
   function set(key, value) { if (w) w.set(key, value) }
   function pct(v) { return strings.t("pct").arg(Commons.I18n.formatNumber(Math.round(v), 0)) }
+  function secs(v) { return strings.t("dur.s").arg(Commons.I18n.formatNumber(v, v < 10 ? 1 : 0)) }
   function fmtLux(v) {
     if (v === null || v === undefined || isNaN(v)) return "–"
     return strings.t("lux").arg(Commons.I18n.formatNumber(v, v < 10 ? 1 : 0))
@@ -101,9 +102,9 @@ Column {
       description: !root.running ? ""
         : !root.w.lightOn ? strings.t("toggle.desc.off")
         : !root.w.here ? strings.t("toggle.desc.away")
+        : root.info.manual ? strings.t("toggle.desc.manual")
         : !root.info.lux_ok ? strings.t("toggle.desc.noLight")
-        : root.w.applying ? strings.t("toggle.desc.active").arg(root.w.dimming)
-        : strings.t("toggle.desc.idle")
+        : strings.t("toggle.desc.active")
       checked: root.w ? root.w.lightOn : false
       foreground: root.fg
       onClicked: root.set("enabled", !root.w.lightOn)
@@ -140,39 +141,48 @@ Column {
         valueColor: root.running && root.info.in_room ? Commons.Color.accent : root.fg
       }
       InfoRow {
-        label: strings.t("row.limit")
-        value: !root.running || root.info.ceiling === null ? strings.t("none")
-          : root.info.override ? strings.t("override").arg(Math.round(root.info.ceiling))
-          : root.pct(root.info.ceiling)
-      }
-      InfoRow {
-        label: strings.t("row.level")
-        value: root.running ? root.pct(root.info.your_level) : ""
+        label: strings.t("row.screen")
+        value: root.running ? root.pct(root.info.target) : ""
       }
     }
 
+    // The two ends of the range the light moves the screen through. Both span the whole
+    // scale so they can be compared at a glance; neither can pass the other.
     SettingSlider {
-      id: strengthSlider
+      id: lightestSlider
       bar: root.bar
-      label: strings.t("strength")
-      valueText: root.pct(strengthSlider.liveValue * 100)
-      minimum: 0
-      maximum: 2
-      step: 0.05
-      value: root.val("strength", 1)
-      onReleased: function(v) { root.set("strength", Math.round(v * 100) / 100) }
+      label: strings.t("lightest")
+      valueText: root.pct(Math.max(lightestSlider.liveValue, root.val("min_brightness", 10)))
+      minimum: 1
+      maximum: 100
+      step: 1
+      integer: true
+      value: root.val("max_brightness", 100)
+      onReleased: function(v) { root.set("max_brightness", Math.max(Math.round(v), root.val("min_brightness", 10))) }
     }
     SettingSlider {
       id: darkestSlider
       bar: root.bar
       label: strings.t("darkest")
-      valueText: root.pct(darkestSlider.liveValue)
+      valueText: root.pct(Math.min(darkestSlider.liveValue, root.val("max_brightness", 100)))
       minimum: 1
-      maximum: 60
+      maximum: 100
       step: 1
       integer: true
       value: root.val("min_brightness", 10)
-      onReleased: function(v) { root.set("min_brightness", Math.round(v)) }
+      onReleased: function(v) { root.set("min_brightness", Math.min(Math.round(v), root.val("max_brightness", 100))) }
+    }
+    // How long the screen takes to move when the light changes
+    SettingSlider {
+      id: fadeSlider
+      bar: root.bar
+      label: strings.t("fade")
+      valueText: root.secs(fadeSlider.liveValue)
+      minimum: 0
+      maximum: 20
+      step: 0.1
+      value: root.val("fade_seconds", 5)
+      onReleased: function(v) { root.set("fade_seconds", Math.round(v * 10) / 10) }
     }
   }
 

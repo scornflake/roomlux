@@ -3,8 +3,9 @@
 //! The light level comes from the laptop's ambient light sensor (Linux IIO) or, for
 //! laptops without one, from a lux sensor in Home Assistant. Optionally the dimming
 //! applies only while the laptop is in one room, judged by the signal strength of
-//! that room's Wi-Fi access point. roomlux also performs the idle dim for hypridle,
-//! so only one program ever moves the backlight and every change can fade.
+//! that room's Wi-Fi access point. roomlux also does the idle dim, told by the Omarchy
+//! bar widget when you step away, so only one program ever moves the backlight and
+//! every change can fade.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -33,12 +34,12 @@ const USAGE: &str = "roomlux: dim the screen to suit the light around it
   roomlux als                       list the laptop's own light sensors (JSON)
   roomlux wifi                      list nearby access points (JSON)
   roomlux live                      update quickly for the next 30 s (the widget uses this)
-  roomlux idle | active             called by hypridle
+  roomlux idle | active             sent by the bar widget when you step away and come back
   roomlux run                       the service
 
 Settings: enabled, source (sensor|homeassistant), sensor_name, ha_url, lux_entity,
-room_only, room_ap, room_signal, dark_lux, bright_lux, strength, min_brightness,
-fade_seconds, idle_dim, idle_after, idle_level, idle_fade_seconds, wake_fade_seconds, poll_seconds,
+room_only, room_ap, room_signal, dark_lux, bright_lux, min_brightness, max_brightness,
+fade_seconds, show_level, idle_dim, idle_after, idle_level, idle_fade_seconds, wake_fade_seconds, poll_seconds,
 idle_poll_seconds, wifi_check_seconds, lux_smoothing_seconds, confirm_checks,
 min_step_percent";
 
@@ -133,16 +134,20 @@ struct Config {
     room_ap: String,
     /// Signal (0-100, as NetworkManager reports it) from which the laptop counts as in the room
     room_signal: i64,
-    /// At or below this the room is dark: the screen is limited to min_brightness
+    /// At or below this the room is dark: the screen goes to min_brightness
     dark_lux: f64,
-    /// At or above this the room is bright: no limit
+    /// At or above this the room is bright: the screen goes to max_brightness
     bright_lux: f64,
-    /// 0 = no dimming, 1 = as calibrated, 2 = twice as much
-    strength: f64,
+    /// Screen brightness in the dark, in percent
     min_brightness: f64,
-    /// Fade for light-driven changes and returning to your level
+    /// Screen brightness in the light, in percent; also where the screen sits when roomlux
+    /// isn't dimming. Starts at the brightness the screen had when roomlux first ran.
+    max_brightness: f64,
+    /// Fade for light-driven changes
     fade_seconds: f64,
-    /// Dim when idle (the Omarchy widget watches for idle; elsewhere hypridle calls `roomlux idle`)
+    /// Show the screen's level next to the bulb in the bar
+    show_level: bool,
+    /// Dim when idle (the Omarchy bar widget watches for idle and calls `roomlux idle`)
     idle_dim: bool,
     /// Seconds without input before the idle dim (used by the widget's idle watch)
     idle_after: f64,
@@ -173,9 +178,10 @@ impl Default for Config {
             room_signal: 60,
             dark_lux: 10.0,
             bright_lux: 1000.0,
-            strength: 1.0,
             min_brightness: 10.0,
+            max_brightness: 100.0,
             fade_seconds: 5.0,
+            show_level: true,
             idle_dim: true,
             idle_after: 120.0,
             idle_level: 10.0,
@@ -205,16 +211,27 @@ fn conf_mtime() -> Option<SystemTime> {
     fs::metadata(conf_path()).and_then(|m| m.modified()).ok()
 }
 
-/// The brightness limit for a light level: min_brightness when dark, 100% when bright,
-/// in between on a log scale (eyes judge light by ratios), then scaled by strength.
-fn ceiling_for(lux: f64, c: &Config) -> f64 {
-    let floor = c.min_brightness.clamp(1.0, 100.0);
+/// The screen brightness for a light level: Screen in the dark at or below dark_lux,
+/// Screen in the light at or above bright_lux, and in between on a log scale (eyes judge
+/// light by ratios).
+fn level_for(lux: f64, c: &Config) -> f64 {
+    let hi = c.max_brightness.clamp(1.0, 100.0);
+    let lo = c.min_brightness.clamp(1.0, hi);
     let dark = c.dark_lux.max(0.1);
     let bright = c.bright_lux.max(dark * 1.01);
     let t = ((lux.max(0.01).ln() - dark.ln()) / (bright.ln() - dark.ln())).clamp(0.0, 1.0);
-    let base = floor + (100.0 - floor) * t;
-    (100.0 - (100.0 - base) * c.strength).clamp(floor, 100.0)
+    lo + (hi - lo) * t
 }
+
+/// A brightness set by hand (brightness keys, Omarchy's display slider). It's held until
+/// the light moves the screen's level by HOLD_POINTS, or a setting changes.
+#[derive(Clone, Copy)]
+struct Manual {
+    pct: f64,
+    /// Where the light had the screen when it was set
+    against: f64,
+}
+const HOLD_POINTS: f64 = 10.0;
 
 // ---------- Wi-Fi ----------
 #[derive(Clone, Debug, PartialEq)]
@@ -363,6 +380,36 @@ struct Als {
 
 fn read_f64(p: &Path) -> Option<f64> {
     fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+/// A light switched on or off: the light changed by at least this factor
+const SWITCH_RATIO: f64 = 3.0;
+
+/// The next light average, kept on a log scale as eyes judge light by ratios, so the
+/// screen dims as quickly as it brightens. A jump of SWITCH_RATIO or more seen twice
+/// in a row is a light switched on or off, and is taken at once; seen once it may be
+/// a passing shadow, so it's ignored. `jump` remembers the direction of the last one.
+fn smooth_lux(avg: f64, jump: &mut i8, lux: f64, dt: f64, tau: f64) -> f64 {
+    let ln = |v: f64| v.max(0.1).ln();
+    let diff = ln(lux) - ln(avg);
+    let dir: i8 = if diff >= SWITCH_RATIO.ln() {
+        1
+    } else if diff <= -SWITCH_RATIO.ln() {
+        -1
+    } else {
+        0
+    };
+    if dir == 0 {
+        *jump = 0;
+        let a = 1.0 - (-dt / tau.max(1.0)).exp();
+        (ln(avg) + a * diff).exp()
+    } else if *jump == dir {
+        *jump = 0;
+        lux
+    } else {
+        *jump = dir;
+        avg
+    }
 }
 
 /// The first IIO device with an illuminance channel (or the one named `want`).
@@ -644,36 +691,26 @@ struct Service {
     lux: Option<f64>,
     lux_avg: Option<f64>,
     lux_at: Option<Instant>,
+    lux_jump: i8,
     lux_ok: Option<bool>,
     lux_error: Option<String>,
     lux_from: String,
     // brightness
-    user_pct: f64,
     expected: i64,
-    override_cap: Option<f64>,
+    manual: Option<Manual>,
     fade: Option<Fade>,
     idle_requested: bool,
     idle: bool,
     last_status: Option<Value>,
     last_write: Instant,
-    last_state: Option<(i64, i64)>,
 }
 
 impl Service {
     fn new() -> Self {
         let bl = Backlight::new();
-        let conf = load_conf();
         let cur = bl.get();
-        let mut user_pct = bl.pct(cur);
-        // After a restart the screen may still be at a level we set: keep the user's own level.
-        if let Some(st) = fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-            let expected = st["expected"].as_i64().unwrap_or(-1000);
-            if (cur - expected).abs() <= (bl.max / 100).max(2) {
-                if let Some(u) = st["user_pct"].as_f64() {
-                    user_pct = u;
-                }
-            }
-        }
+        init_max_brightness(bl.pct(cur));
+        let conf = load_conf();
         Service {
             mtime: conf_mtime(),
             conf,
@@ -693,18 +730,17 @@ impl Service {
             lux: None,
             lux_avg: None,
             lux_at: None,
+            lux_jump: 0,
             lux_ok: None,
             lux_error: None,
             lux_from: String::new(),
-            user_pct,
             expected: cur,
-            override_cap: None,
+            manual: None,
             fade: None,
             idle_requested: false,
             idle: false,
             last_status: None,
             last_write: Instant::now(),
-            last_state: None,
             bl,
         }
     }
@@ -789,10 +825,17 @@ impl Service {
             Ok(r) => {
                 self.lux_avg = Some(match (self.lux_avg, self.lux_at) {
                     (Some(avg), Some(at)) if self.lux_wanted_fast() => {
-                        let a = 1.0 - (-at.elapsed().as_secs_f64() / self.conf.lux_smoothing_seconds.max(1.0)).exp();
-                        avg + a * (r.lux - avg)
+                        let tau = self.conf.lux_smoothing_seconds;
+                        let next = smooth_lux(avg, &mut self.lux_jump, r.lux, at.elapsed().as_secs_f64(), tau);
+                        if next == r.lux && (next.max(0.1) / avg.max(0.1)).ln().abs() >= SWITCH_RATIO.ln() {
+                            log(format!("light switched: {} → {} lx", fmt_lux(avg), fmt_lux(next)));
+                        }
+                        next
                     }
-                    _ => r.lux,
+                    _ => {
+                        self.lux_jump = 0;
+                        r.lux
+                    }
                 });
                 self.lux_at = Some(Instant::now());
                 if self.lux_ok != Some(true) || self.lux_from != r.from {
@@ -814,20 +857,23 @@ impl Service {
         }
     }
 
-    /// The brightness limit in percent, when light-based dimming is active
-    fn ceiling(&self) -> Option<f64> {
+    /// The screen's level for the light now, when light-based dimming is active
+    fn light_level(&self) -> Option<f64> {
         let c = &self.conf;
         if !(c.enabled && self.here() && self.lux_ok == Some(true)) {
             return None;
         }
-        Some(ceiling_for(self.lux_avg?, c))
+        Some(level_for(self.lux_avg?, c))
+    }
+
+    /// Where the light puts the screen: its level, or Screen in the light when dimming is
+    /// off, the laptop is away from the room, or there's no reading
+    fn light_target(&self) -> f64 {
+        self.light_level().unwrap_or(self.conf.max_brightness.clamp(1.0, 100.0))
     }
 
     fn target_pct(&self) -> f64 {
-        match (self.ceiling(), self.override_cap) {
-            (Some(cap), None) => self.user_pct.min(cap),
-            _ => self.user_pct,
-        }
+        self.manual.map_or_else(|| self.light_target(), |m| m.pct)
     }
 
     fn start_fade(&mut self, to: i64, secs: f64) {
@@ -861,20 +907,26 @@ impl Service {
         let old = std::mem::replace(&mut self.conf, load_conf());
         let c = &self.conf;
         log(format!(
-            "config: {}, light from {}, {}, strength {}, dark {} lx, bright {} lx",
+            "config: {}, light from {}, {}, screen {}% to {}%, dark {} lx, bright {} lx",
             if c.enabled { "on" } else { "off" },
             if c.source == "homeassistant" { "Home Assistant" } else { "the laptop's sensor" },
             if c.room_only { "only in the room" } else { "anywhere" },
-            c.strength,
+            c.min_brightness,
+            c.max_brightness,
             c.dark_lux,
             c.bright_lux
         ));
+        // A setting changed in the card: show its effect rather than a level set by hand
+        if self.manual.take().is_some() {
+            log("following the light again");
+        }
         let source_changed =
             old.source != c.source || old.ha_url != c.ha_url || old.lux_entity != c.lux_entity || old.sensor_name != c.sensor_name;
         let room_changed = old.room_ap != c.room_ap || old.room_signal != c.room_signal || old.room_only != c.room_only;
         if source_changed {
             self.lux = None;
             self.lux_avg = None;
+            self.lux_jump = 0;
             self.lux_ok = None;
             self.lux_error = None;
             kick(&self.lux_kick);
@@ -896,7 +948,7 @@ impl Service {
         let tol = (self.bl.max / 100).max(2);
         let cur = self.bl.get();
 
-        // Idle transitions requested by hypridle
+        // Idle transitions requested by the bar widget
         let want_idle = self.idle_requested && self.conf.idle_dim && !stay_awake_path().exists();
         if want_idle != self.idle {
             self.idle = want_idle;
@@ -911,41 +963,51 @@ impl Service {
             }
             return;
         }
+        let moved_by_hand = self.fade.is_none() && (cur - self.expected).abs() > tol;
         if self.idle {
-            self.step_fade();
-            return;
+            if !moved_by_hand {
+                self.step_fade();
+                return;
+            }
+            // Brightness keys or the display slider while dimmed: they're back, even if
+            // nothing told us so. Stay awake until the next idle.
+            self.idle = false;
+            self.idle_requested = false;
+            log("active (brightness changed by hand)");
         }
 
-        // Someone else moved the backlight (brightness keys, the OSD): that's the user's level
+        // Someone else moved the backlight (brightness keys, Omarchy's display slider): hold it
         if (cur - self.expected).abs() > tol {
             self.fade = None;
-            self.user_pct = self.bl.pct(cur);
             self.expected = cur;
-            self.override_cap = self.ceiling().filter(|cap| self.user_pct > cap + 1.0);
-            log(format!(
-                "manual change to {:.0}%{}",
-                self.user_pct,
-                if self.override_cap.is_some() { " (above the limit: leaving it)" } else { "" }
-            ));
+            let pct = self.bl.pct(cur);
+            self.manual = Some(Manual { pct, against: self.light_target() });
+            log(format!("set by hand to {pct:.0}%: holding it until the light changes"));
             return;
         }
-
-        let cap = self.ceiling();
-        if let Some(oc) = self.override_cap {
-            if cap.is_none_or(|c| (c - oc).abs() >= 10.0) {
-                self.override_cap = None;
+        if let Some(m) = self.manual {
+            if (self.light_target() - m.against).abs() >= HOLD_POINTS {
+                self.manual = None;
+                log("the light changed: following it again");
             }
         }
+
         let goal = self.bl.raw(self.target_pct());
         let min_step = self.bl.raw(self.conf.min_step_percent);
         if let Some(f) = &self.fade {
             if (goal - f.to).abs() > min_step {
-                self.start_fade(goal, self.conf.fade_seconds);
+                // Head for the new level but finish when this fade would have, so a change
+                // takes the fade time however the light moves on the way (with a moment's
+                // grace near the end, rather than a jump)
+                let left = f.secs - f.start.elapsed().as_secs_f64();
+                self.start_fade(goal, left.max(self.conf.fade_seconds.min(1.0)));
             }
             self.step_fade();
         } else if (goal - cur).abs() > tol {
-            let back_to_user = (goal - self.bl.raw(self.user_pct)).abs() <= tol;
-            if back_to_user || (goal - cur).abs() >= min_step {
+            // Small steps wait for a bigger one, except to settle at either end of the range
+            let ends = [self.conf.min_brightness, self.conf.max_brightness];
+            let at_end = ends.iter().any(|e| (goal - self.bl.raw(*e)).abs() <= tol);
+            if at_end || (goal - cur).abs() >= min_step {
                 self.start_fade(goal, self.conf.fade_seconds);
             }
         }
@@ -953,7 +1015,7 @@ impl Service {
 
     fn write_status(&mut self) {
         let c = &self.conf;
-        let ceil = self.ceiling();
+        let level = self.light_level();
         let target = self.target_pct();
         let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
         let groups = group_aps(&self.aps);
@@ -976,13 +1038,11 @@ impl Service {
             "wifi_error": self.wifi_error,
             "aps": if self.live { groups.iter().take(16).map(|g| group_json(g)).collect::<Vec<_>>() } else { Vec::new() },
             "live": self.live,
-            "limit_for_light": self.lux_avg.map(|l| ceiling_for(l, c).round()),
-            "ceiling": ceil.map(f64::round),
-            "your_level": self.user_pct.round(),
+            "level_for_light": self.lux_avg.map(|l| level_for(l, c).round()),
+            "light_level": level.map(f64::round),
             "target": target.round(),
             "brightness": self.bl.pct(self.bl.get()).round(),
-            "dimming": (self.user_pct - target).max(0.0).round(),
-            "override": self.override_cap.is_some(),
+            "manual": self.manual.is_some(),
             "idle": self.idle,
             "fading": self.fade.is_some(),
         });
@@ -997,18 +1057,6 @@ impl Service {
             let _ = write_atomic(&status_path(), &(out.to_string() + "\n"));
             self.last_status = Some(s);
             self.last_write = Instant::now();
-        }
-    }
-
-    fn save_state(&mut self) {
-        if self.fade.is_some() {
-            return;
-        }
-        let st = ((self.user_pct * 100.0).round() as i64, self.expected);
-        if self.last_state != Some(st) {
-            let text = json!({"user_pct": self.user_pct, "expected": self.expected}).to_string();
-            let _ = write_atomic(&state_path(), &text);
-            self.last_state = Some(st);
         }
     }
 
@@ -1027,7 +1075,6 @@ impl Service {
         loop {
             self.tick();
             self.write_status();
-            self.save_state();
             let wait = if self.fade.is_some() { Duration::from_millis(33) } else { Duration::from_secs(1) };
             let mut ev = match rx.recv_timeout(wait) {
                 Ok(e) => Some(e),
@@ -1053,9 +1100,9 @@ impl Service {
 
     fn shutdown(&mut self) {
         log("stopping");
-        let user = self.bl.raw(self.user_pct);
-        if (self.bl.get() - user).abs() > 2 {
-            self.bl.set(user as f64); // leave the screen at the user's level
+        // Don't leave the screen idle-dark; otherwise it stays where it is
+        if self.idle {
+            self.bl.set(self.bl.raw(self.target_pct()) as f64);
         }
         let _ = fs::remove_file(pid_path());
         let _ = fs::remove_file(status_path());
@@ -1205,7 +1252,7 @@ fn parse_setting(key: &str, value: &str, conf: &Config) -> Result<Value, String>
         _ => Err("use true or false".to_string()),
     };
     match key {
-        "enabled" | "room_only" | "idle_dim" => boolean(value),
+        "enabled" | "room_only" | "idle_dim" | "show_level" => boolean(value),
         "source" => match value {
             "sensor" | "homeassistant" => Ok(json!(value)),
             _ => Err("use sensor (the laptop's own) or homeassistant".into()),
@@ -1248,9 +1295,9 @@ fn parse_setting(key: &str, value: &str, conf: &Config) -> Result<Value, String>
         }
         _ => {
             let (lo, hi, int) = match key {
-                "strength" => (0.0, 2.0, false),
                 "fade_seconds" => (0.0, 30.0, false),
                 "min_brightness" => (1.0, 100.0, true),
+                "max_brightness" => (1.0, 100.0, true),
                 "dark_lux" => (0.0, 100_000.0, false),
                 "bright_lux" => (0.1, 200_000.0, false),
                 "room_signal" => (1.0, 100.0, true),
@@ -1271,6 +1318,12 @@ fn parse_setting(key: &str, value: &str, conf: &Config) -> Result<Value, String>
                 return Err(format!("{value} is not a number"));
             }
             let n = n.clamp(lo, hi);
+            if key == "min_brightness" && n.round() > conf.max_brightness {
+                return Err(format!("{}% is brighter than the screen in the light ({}%)", n.round(), conf.max_brightness));
+            }
+            if key == "max_brightness" && n.round() < conf.min_brightness {
+                return Err(format!("{}% is darker than the screen in the dark ({}%)", n.round(), conf.min_brightness));
+            }
             if key == "dark_lux" && n >= conf.bright_lux {
                 return Err(format!("{} lx is brighter than your bright level ({} lx)", fmt_lux(n), fmt_lux(conf.bright_lux)));
             }
@@ -1282,8 +1335,7 @@ fn parse_setting(key: &str, value: &str, conf: &Config) -> Result<Value, String>
     }
 }
 
-fn set_cmd(key: &str, value: &str) -> Result<(), String> {
-    let v = parse_setting(key, value, &load_conf())?;
+fn store_setting(key: &str, v: &Value) -> Result<(), String> {
     let mut obj: Map<String, Value> = fs::read_to_string(conf_path())
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -1291,10 +1343,31 @@ fn set_cmd(key: &str, value: &str) -> Result<(), String> {
     obj.insert(key.into(), v.clone());
     fs::create_dir_all(conf_dir()).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(&Value::Object(obj)).unwrap() + "\n";
-    write_atomic(&conf_path(), &text).map_err(|e| e.to_string())?;
+    write_atomic(&conf_path(), &text).map_err(|e| e.to_string())
+}
+
+fn set_cmd(key: &str, value: &str) -> Result<(), String> {
+    let v = parse_setting(key, value, &load_conf())?;
+    store_setting(key, &v)?;
     notify_service();
     println!("{key} = {v}");
     Ok(())
+}
+
+/// Screen in the light starts at the brightness the user already had: the level they last
+/// chose (kept by versions before it was a setting), or else the screen as it is now.
+fn init_max_brightness(now_pct: f64) {
+    let read = |p: PathBuf| fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let conf = read(conf_path());
+    if conf.as_ref().is_some_and(|c| c.get("max_brightness").is_some()) || (conf.is_none() && conf_path().exists()) {
+        return; // already set, or the file is unreadable: leave it alone
+    }
+    let saved = read(state_path()).and_then(|st| st["user_pct"].as_f64());
+    let start = saved.unwrap_or(now_pct).round().clamp(5.0, 100.0).max(load_conf().min_brightness);
+    match store_setting("max_brightness", &json!(start)) {
+        Ok(()) => log(format!("screen in the light starts at {start}%")),
+        Err(e) => log(format!("couldn't save the screen in the light: {e}")),
+    }
 }
 
 fn calibrate(what: &str) -> Result<(), String> {
@@ -1407,28 +1480,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ceiling_follows_dark_and_bright_on_a_log_scale() {
-        let c = Config { dark_lux: 10.0, bright_lux: 1000.0, min_brightness: 10.0, ..Config::default() };
-        assert_eq!(ceiling_for(0.0, &c), 10.0);
-        assert_eq!(ceiling_for(10.0, &c), 10.0);
-        assert_eq!(ceiling_for(1000.0, &c), 100.0);
-        assert_eq!(ceiling_for(50_000.0, &c), 100.0);
-        assert!((ceiling_for(100.0, &c) - 55.0).abs() < 0.01); // halfway in log terms
-    }
-
-    #[test]
-    fn strength_scales_the_dimming() {
-        let c = |strength| Config { dark_lux: 10.0, bright_lux: 1000.0, min_brightness: 10.0, strength, ..Config::default() };
-        assert_eq!(ceiling_for(100.0, &c(0.0)), 100.0);
-        assert!((ceiling_for(100.0, &c(0.5)) - 77.5).abs() < 0.01);
-        assert!((ceiling_for(100.0, &c(2.0)) - 10.0).abs() < 0.01); // floored
+    fn level_goes_from_dark_to_light_on_a_log_scale() {
+        let c = Config { dark_lux: 10.0, bright_lux: 1000.0, min_brightness: 10.0, max_brightness: 100.0, ..Config::default() };
+        assert_eq!(level_for(0.0, &c), 10.0);
+        assert_eq!(level_for(10.0, &c), 10.0);
+        assert_eq!(level_for(1000.0, &c), 100.0);
+        assert_eq!(level_for(50_000.0, &c), 100.0);
+        assert!((level_for(100.0, &c) - 55.0).abs() < 0.01); // halfway in log terms
+        // Screen in the light below 100%: the same curve, ending there
+        let c = Config { max_brightness: 70.0, ..c };
+        assert_eq!(level_for(1000.0, &c), 70.0);
+        assert!((level_for(100.0, &c) - 40.0).abs() < 0.01);
     }
 
     #[test]
     fn copes_with_odd_calibration() {
         let c = Config { dark_lux: 0.0, bright_lux: 0.0, min_brightness: 5.0, ..Config::default() };
-        let v = ceiling_for(0.5, &c);
+        let v = level_for(0.5, &c);
         assert!((5.0..=100.0).contains(&v));
+        // Dark brighter than light can't come from the card, but a hand edit could do it
+        let c = Config { min_brightness: 80.0, max_brightness: 40.0, ..Config::default() };
+        assert_eq!(level_for(0.0, &c), 40.0);
+        assert_eq!(level_for(1e6, &c), 40.0);
     }
 
     #[test]
@@ -1521,7 +1594,37 @@ mod tests {
         assert_eq!(parse_setting("room_signal", "140", &c).unwrap(), 100);
         assert!(parse_setting("dark_lux", "2000", &c).is_err()); // above bright (1000)
         assert!(parse_setting("bright_lux", "5", &c).is_err()); // below dark (10)
-        assert!(parse_setting("strength", "NaN", &c).is_err());
+        assert!(parse_setting("max_brightness", "NaN", &c).is_err());
+        assert!(parse_setting("min_brightness", "60", &Config { max_brightness: 50.0, ..Config::default() }).is_err());
+        assert!(parse_setting("max_brightness", "20", &Config { min_brightness: 30.0, ..Config::default() }).is_err());
+        assert_eq!(parse_setting("max_brightness", "77", &c).unwrap(), 77);
+        assert_eq!(parse_setting("show_level", "off", &c).unwrap(), false);
         assert!(parse_setting("nope", "1", &c).is_err());
     }
+
+    #[test]
+    fn follows_a_light_switch_quickly_and_ignores_shadows() {
+        let mut jump = 0;
+        // Lights off: the first low reading might be a shadow, the second is taken at once
+        let a = smooth_lux(280.0, &mut jump, 16.5, 5.0, 30.0);
+        assert_eq!(a, 280.0);
+        assert_eq!(smooth_lux(a, &mut jump, 15.9, 5.0, 30.0), 15.9);
+        // A passing shadow: one low reading, then back
+        let mut jump = 0;
+        let a = smooth_lux(280.0, &mut jump, 20.0, 5.0, 30.0);
+        assert_eq!(smooth_lux(a, &mut jump, 279.0, 5.0, 30.0).round(), 280.0);
+        // Flicker under the switch ratio is averaged, not followed
+        let mut jump = 0;
+        let mut avg = 14.0;
+        for lux in [10.4, 18.9, 12.0, 19.5, 10.6, 18.6, 9.5, 21.6] {
+            avg = smooth_lux(avg, &mut jump, lux, 5.0, 30.0);
+            assert!((11.0..18.0).contains(&avg), "{avg}");
+        }
+        // On a log scale halving and doubling move the average equally far
+        let (mut j1, mut j2) = (0, 0);
+        let down = smooth_lux(100.0, &mut j1, 50.0, 5.0, 30.0);
+        let up = smooth_lux(100.0, &mut j2, 200.0, 5.0, 30.0);
+        assert!(((100.0 / down) - (up / 100.0)).abs() < 1e-9);
+    }
+
 }

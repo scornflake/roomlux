@@ -483,22 +483,11 @@ Column {
 
     CardCaption {
       width: parent.width
-      text: !root.running || root.info.limit_for_light === null ? strings.t("levels.noLight")
-        : strings.t("levels.explain").arg(root.fmtLux(root.info.lux)).arg(root.pct(root.info.limit_for_light))
+      text: !root.running || root.info.level_for_light === null ? strings.t("levels.noLight")
+        : strings.t("levels.explain").arg(root.fmtLux(root.info.lux)).arg(root.pct(root.info.level_for_light))
     }
 
     PanelSectionHeader { text: strings.t("levels.timing"); foreground: root.fg }
-    SettingSlider {
-      id: fadeSlider
-      bar: root.bar
-      label: strings.t("fade")
-      valueText: root.secs(fadeSlider.liveValue, 1)
-      minimum: 0
-      maximum: 10
-      step: 0.1
-      value: root.val("fade_seconds", 5)
-      onReleased: function(v) { root.set("fade_seconds", Math.round(v * 10) / 10) }
-    }
     SettingSlider {
       id: smoothingSlider
       bar: root.bar
@@ -511,6 +500,7 @@ Column {
       value: root.val("lux_smoothing_seconds", 30)
       onReleased: function(v) { root.set("lux_smoothing_seconds", Math.round(v)) }
     }
+    CardCaption { width: parent.width; text: strings.t("levels.smoothing.hint") }
     SettingSlider {
       id: stepSlider
       bar: root.bar
@@ -522,6 +512,16 @@ Column {
       integer: true
       value: root.val("min_step_percent", 3)
       onReleased: function(v) { root.set("min_step_percent", Math.round(v)) }
+    }
+
+    PanelSectionHeader { text: strings.t("levels.bar"); foreground: root.fg }
+    Toggle {
+      width: parent.width
+      label: strings.t("levels.showLevel")
+      description: strings.t("levels.showLevel.desc")
+      checked: root.val("show_level", true) === true
+      foreground: root.fg
+      onClicked: root.set("show_level", !(root.val("show_level", true) === true))
     }
   }
 

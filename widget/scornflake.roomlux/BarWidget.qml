@@ -45,8 +45,9 @@ BarWidget {
 
   readonly property bool lightOn: running && val("enabled", false) === true
   readonly property bool here: running && info.here
-  readonly property int dimming: running ? info.dimming : 0
-  readonly property bool applying: lightOn && here && dimming > 0
+  // The light is setting the screen: the bar shows the screen's level
+  readonly property bool following: lightOn && here && info.lux_ok
+  readonly property string level: running ? strings.t("pct").arg(Commons.I18n.formatNumber(info.target, 0)) : ""
 
   // ---- status from the service ----
   readonly property var bssidPattern: /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/
@@ -93,8 +94,8 @@ BarWidget {
       aps: aps,
       dark_lux: Math.max(0, root.num(d.dark_lux, 10)),
       bright_lux: Math.max(0.1, root.num(d.bright_lux, 1000)),
-      strength: root.clamp(root.num(d.strength, 1), 0, 2),
       min_brightness: root.clamp(Math.round(root.num(d.min_brightness, 10)), 1, 100),
+      max_brightness: root.clamp(Math.round(root.num(d.max_brightness, 100)), 1, 100),
       fade_seconds: root.clamp(root.num(d.fade_seconds, 5), 0, 30),
       sensor_name: root.str(d.sensor_name, 64),
       idle_dim: d.idle_dim !== false,
@@ -108,12 +109,12 @@ BarWidget {
       lux_smoothing_seconds: root.clamp(root.num(d.lux_smoothing_seconds, 30), 1, 600),
       confirm_checks: root.clamp(Math.round(root.num(d.confirm_checks, 2)), 1, 10),
       min_step_percent: root.clamp(root.num(d.min_step_percent, 3), 0, 20),
-      limit_for_light: root.num(d.limit_for_light, null),
-      ceiling: root.num(d.ceiling, null),
-      your_level: Math.round(root.num(d.your_level, 0)),
+      level_for_light: root.num(d.level_for_light, null),
+      light_level: root.num(d.light_level, null),
+      target: Math.round(root.num(d.target, 0)),
       brightness: Math.round(root.num(d.brightness, 0)),
-      dimming: Math.max(0, Math.round(root.num(d.dimming, 0))),
-      override: d.override === true,
+      manual: d.manual === true,
+      show_level: d.show_level !== false,
       idle: d.idle === true
     }
     root.info = next
@@ -282,16 +283,36 @@ BarWidget {
   // (unless something holds the screen on, like a playing video) roomlux dims; the first
   // input brings it back.
   readonly property bool idleWatch: running && info.idle_dim
-  readonly property int idleAfter: running ? info.idle_after : 120
-  // A retimed monitor can keep its old notification; switching it off and on rebinds it.
-  onIdleAfterChanged: if (!idleMonitor.isIdle) idleRearm.restart()
+  readonly property int idleAfter: running ? Math.max(15, Math.round(info.idle_after)) : 120
+  // A retimed monitor can keep its old notification and never report the user coming back,
+  // so the timeout only changes while they're here; switching it off and on rebinds it.
+  function retimeIdle() {
+    if (idleMonitor.isIdle || idleMonitor.timeout === idleAfter) return
+    idleMonitor.timeout = idleAfter
+    idleRearm.restart()
+  }
+  onIdleAfterChanged: retimeIdle()
+  Component.onCompleted: retimeIdle()
   Timer { id: idleRearm; interval: 150 }
   IdleMonitor {
     id: idleMonitor
     enabled: root.idleWatch && !idleRearm.running
-    timeout: root.idleAfter
+    timeout: 120
     respectInhibitors: true
-    onIsIdleChanged: root.run([isIdle ? "idle" : "active"])
+    onIsIdleChanged: {
+      root.run([isIdle ? "idle" : "active"])
+      if (!isIdle) root.retimeIdle()
+    }
+  }
+  // The "idle" and "active" commands run as separate processes and can arrive out of order,
+  // and a reload starts a fresh monitor: if the service thinks we're away while we're
+  // plainly here, tell it so rather than leave the screen dark.
+  readonly property bool idleMismatch: running && info.idle && !idleMonitor.isIdle
+  onIdleMismatchChanged: if (idleMismatch) idleResync.restart()
+  Timer {
+    id: idleResync
+    interval: 1500
+    onTriggered: if (root.idleMismatch) root.run(["active"])
   }
 
   // ---- the card ----
@@ -329,15 +350,14 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     // A light bulb with a filament: lit while the light is being followed here
-    text: (root.lightOn && root.here ? "󱠂" : "󱠃") + (root.applying ? " " + strings.t("pct").arg("−" + root.dimming) : "")
+    text: (root.lightOn && root.here ? "󱠂" : "󱠃") + (root.following && root.val("show_level", true) ? " " + root.level : "")
     dimmed: !root.lightOn || !root.here
     tooltipText: root.panelOpen ? ""
       : !root.running ? strings.t("tooltip.notRunning")
       : !root.lightOn ? strings.t("tooltip.off")
       : !root.here ? strings.t("tooltip.away")
       : !root.info.lux_ok ? strings.t("tooltip.noLight")
-      : root.applying ? strings.t("tooltip.active").arg(Commons.I18n.formatNumber(Math.round(root.info.lux || 0), 0)).arg(root.dimming)
-      : strings.t("tooltip.here").arg(Commons.I18n.formatNumber(Math.round(root.info.lux || 0), 0))
+      : strings.t("tooltip.active").arg(Commons.I18n.formatNumber(Math.round(root.info.lux || 0), 0)).arg(root.level)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         if (root.running) root.set("enabled", !root.lightOn)

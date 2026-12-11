@@ -46,7 +46,7 @@
   "sensor.finding": "Looking…",
   "sensor.connected": "Connected: %1",
   "sensor.timing": "Reading the light",
-  "sensor.poll": "While dimming, every",
+  "sensor.poll": "While following the light, every",
   "sensor.idlePoll": "Otherwise, every",
   "room.toggle": "Only in one room",
   "room.desc.on": "Applies only near the room's access point",

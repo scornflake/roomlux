@@ -1,8 +1,30 @@
 # roomlux
 
-Dims a laptop screen to suit the light in the room. You choose how bright the screen
-should be in the light and in the dark, and roomlux fades between the two as the
-light changes. It also dims the screen when you step away.
+**Still setting your laptop's screen brightness *by hand*, like some kind of animal?**
+
+**Is your laptop so old it never got a light sensor?**
+
+**Do you happen to have Home Assistant, lux sensors and other things normal people
+don't keep in their homes?**
+
+**Well, friend, have I got an over-engineered solution for you!**
+
+Introducing **roomlux**! It reads the light in your room, from your laptop's own
+sensor or, for the discerning enthusiast, from Home Assistant across your network,
+and fades your screen to match. It'll even check your Wi-Fi signal to make sure
+you're in the right room first. All of this, to save you pressing a key!
+
+But wait, there's more! Walk away and it dims the screen for you! Come back and it's
+bright again! There's a light bulb in your bar! No config files! Order now!\*
+
+<sub>\*roomlux is free. Ordering is neither required nor possible.</sub>
+
+---
+
+In plain terms: roomlux dims a laptop screen to suit the light in the room. You
+choose how bright the screen should be in the light and in the dark, and roomlux
+fades between the two as the light changes. It also dims the screen when you step
+away.
 
 It's a small Rust service (about 1 MB, a few MB of memory) with a bar widget for
 [Omarchy](https://omarchy.org). Everything is set from the widget; there's no config

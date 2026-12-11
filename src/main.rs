@@ -1,34 +1,60 @@
-//! roomlux: dim a laptop screen to suit the room's light level, only when in that room.
+//! roomlux: dim a laptop screen to suit the light around it.
 //!
-//! Lux comes from Home Assistant. Being "in the room" is decided by a Wi-Fi
-//! fingerprint, learned with `roomlux learn office` (and optionally `learn away`
-//! elsewhere). roomlux also performs the idle dim for hypridle, so only one
-//! program ever moves the backlight and every change can fade.
+//! The light level comes from the laptop's ambient light sensor (Linux IIO) or, for
+//! laptops without one, from a lux sensor in Home Assistant. Optionally the dimming
+//! applies only while the laptop is in one room, judged by the signal strength of
+//! that room's Wi-Fi access point. roomlux also performs the idle dim for hypridle,
+//! so only one program ever moves the backlight and every change can fade.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, BufRead, Read, Write};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-const USAGE: &str = "roomlux: dim the screen to suit the room's light, only when in that room
+const USAGE: &str = "roomlux: dim the screen to suit the light around it
 
-  roomlux learn office|away [--samples N]   record where you are now
-  roomlux where                             classify the current location once
-  roomlux forget [office|away]              drop learned samples
-  roomlux status                            what the service sees (JSON)
-  roomlux set KEY VALUE                     enabled, location, strength, fade_seconds, ...
-  roomlux toggle                            turn lux dimming on or off
-  roomlux idle | active                     called by hypridle
-  roomlux run                               the service loop";
+  roomlux status                    what the service sees (JSON)
+  roomlux toggle                    turn light-based dimming on or off
+  roomlux set KEY VALUE             change a setting; the service applies it at once
+  roomlux calibrate dark|bright     take the current light level as dark or bright
+  roomlux calibrate room            take the current Wi-Fi signal as the edge of the room
+  roomlux token [--clear]           save a Home Assistant token read from stdin, or delete it
+  roomlux sensors                   list Home Assistant light sensors (JSON)
+  roomlux als                       list the laptop's own light sensors (JSON)
+  roomlux wifi                      list nearby access points (JSON)
+  roomlux live                      update quickly for the next 30 s (the widget uses this)
+  roomlux idle | active             called by hypridle
+  roomlux run                       the service
+
+Settings: enabled, source (sensor|homeassistant), sensor_name, ha_url, lux_entity,
+room_only, room_ap, room_signal, dark_lux, bright_lux, strength, min_brightness,
+fade_seconds, idle_dim, idle_after, idle_level, idle_fade_seconds, wake_fade_seconds, poll_seconds,
+idle_poll_seconds, wifi_check_seconds, lux_smoothing_seconds, confirm_checks,
+min_step_percent";
+
+/// How long `roomlux live` keeps quick updates going; the widget renews it while open
+const LIVE_SECONDS: u64 = 30;
+/// Pause between Wi-Fi scans while live (a scan itself takes about 2 s)
+const LIVE_SCAN_GAP: f64 = 1.5;
+/// Light poll interval while live
+const LIVE_LUX_SECONDS: f64 = 2.0;
+/// `calibrate room` puts the edge of the room this far below the signal where you stand
+const ROOM_EDGE_MARGIN: i64 = 5;
+
+/// Update rates shared with the worker threads. For Wi-Fi, SLOW means no scanning.
+const SLOW: u8 = 0;
+const FAST: u8 = 1;
+const LIVE: u8 = 2;
 
 // ---------- Paths ----------
 fn home() -> PathBuf {
@@ -39,9 +65,6 @@ fn conf_dir() -> PathBuf {
 }
 fn conf_path() -> PathBuf {
     conf_dir().join("config.json")
-}
-fn prints_path() -> PathBuf {
-    conf_dir().join("fingerprints.json")
 }
 fn token_path() -> PathBuf {
     conf_dir().join("ha-token")
@@ -58,19 +81,39 @@ fn pid_path() -> PathBuf {
 fn state_path() -> PathBuf {
     run_dir().join("roomlux.state")
 }
+fn live_path() -> PathBuf {
+    run_dir().join("roomlux.live")
+}
 fn stay_awake_path() -> PathBuf {
     home().join(".local/state/omarchy/indicators/stay-awake")
 }
+const IIO_DIR: &str = "/sys/bus/iio/devices";
 
 fn log(msg: impl AsRef<str>) {
     // journald adds timestamps; keep the line short
     println!("{}", msg.as_ref());
 }
 
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, text)?;
     fs::rename(tmp, path)
+}
+
+/// Like write_atomic, but the file is never readable by anyone else, not even briefly.
+fn write_secret(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    fs::rename(tmp, path)
+}
+
+/// Text from outside (network names, Home Assistant names) without control
+/// characters, cut to a sensible length.
+fn clean_text(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 // ---------- Config ----------
@@ -78,30 +121,42 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 #[serde(default)]
 struct Config {
     enabled: bool,
-    /// auto (Wi-Fi), office, or away
-    location: String,
-    /// 0 = no dimming, 1 = the curve as written, 2 = twice as much
+    /// "sensor" (the laptop's ambient light sensor) or "homeassistant"
+    source: String,
+    /// Which IIO device to use when there are several; empty picks the first
+    sensor_name: String,
+    ha_url: String,
+    lux_entity: String,
+    /// Apply only while the laptop is in the room with `room_ap`
+    room_only: bool,
+    /// BSSID of the access point in that room
+    room_ap: String,
+    /// Signal (0-100, as NetworkManager reports it) from which the laptop counts as in the room
+    room_signal: i64,
+    /// At or below this the room is dark: the screen is limited to min_brightness
+    dark_lux: f64,
+    /// At or above this the room is bright: no limit
+    bright_lux: f64,
+    /// 0 = no dimming, 1 = as calibrated, 2 = twice as much
     strength: f64,
-    /// fade for lux-driven changes and returning to your level
+    min_brightness: f64,
+    /// Fade for light-driven changes and returning to your level
     fade_seconds: f64,
+    /// Dim when idle (the Omarchy widget watches for idle; elsewhere hypridle calls `roomlux idle`)
+    idle_dim: bool,
+    /// Seconds without input before the idle dim (used by the widget's idle watch)
+    idle_after: f64,
     idle_level: f64,
     idle_fade_seconds: f64,
     wake_fade_seconds: f64,
-    /// lux dimming never goes below this percent
-    min_brightness: f64,
-    ha_url: String,
-    lux_entity: String,
-    /// lux poll while dimming is active
+    /// Light poll while dimming is active
     poll_seconds: f64,
-    /// lux poll otherwise, to keep the widget current
+    /// Light poll otherwise, to keep the widget current
     idle_poll_seconds: f64,
     wifi_check_seconds: f64,
-    /// [lux, max brightness %] pairs, interpolated on a log scale
-    curve: Vec<[f64; 2]>,
     lux_smoothing_seconds: f64,
     min_step_percent: f64,
-    office_threshold: f64,
-    min_signal: i64,
+    /// Scans in a row needed to enter or leave the room
     confirm_checks: u32,
 }
 
@@ -109,31 +164,28 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             enabled: true,
-            location: "auto".into(),
+            source: "sensor".into(),
+            sensor_name: String::new(),
+            ha_url: "http://homeassistant.local:8123".into(),
+            lux_entity: String::new(),
+            room_only: false,
+            room_ap: String::new(),
+            room_signal: 60,
+            dark_lux: 10.0,
+            bright_lux: 1000.0,
             strength: 1.0,
+            min_brightness: 10.0,
             fade_seconds: 5.0,
+            idle_dim: true,
+            idle_after: 120.0,
             idle_level: 10.0,
             idle_fade_seconds: 2.0,
             wake_fade_seconds: 0.4,
-            min_brightness: 5.0,
-            ha_url: "http://homeassistant.local:8123".into(),
-            lux_entity: String::new(),
             poll_seconds: 5.0,
             idle_poll_seconds: 60.0,
             wifi_check_seconds: 60.0,
-            curve: vec![
-                [0.0, 10.0],
-                [10.0, 20.0],
-                [50.0, 35.0],
-                [150.0, 50.0],
-                [300.0, 65.0],
-                [600.0, 85.0],
-                [1000.0, 100.0],
-            ],
             lux_smoothing_seconds: 30.0,
             min_step_percent: 3.0,
-            office_threshold: 15.0,
-            min_signal: 35,
             confirm_checks: 2,
         }
     }
@@ -153,72 +205,230 @@ fn conf_mtime() -> Option<SystemTime> {
     fs::metadata(conf_path()).and_then(|m| m.modified()).ok()
 }
 
-// ---------- Wi-Fi fingerprint ----------
-type Scan = HashMap<String, i64>;
-type Prints = HashMap<String, Vec<Scan>>;
-
-fn wifi_scan(rescan: &str) -> std::io::Result<Scan> {
-    let out = Command::new("nmcli")
-        .args(["-t", "-f", "BSSID,SIGNAL", "dev", "wifi", "list", "--rescan", rescan])
-        .stderr(Stdio::null())
-        .output()?;
-    Ok(parse_nmcli(&String::from_utf8_lossy(&out.stdout)))
+/// The brightness limit for a light level: min_brightness when dark, 100% when bright,
+/// in between on a log scale (eyes judge light by ratios), then scaled by strength.
+fn ceiling_for(lux: f64, c: &Config) -> f64 {
+    let floor = c.min_brightness.clamp(1.0, 100.0);
+    let dark = c.dark_lux.max(0.1);
+    let bright = c.bright_lux.max(dark * 1.01);
+    let t = ((lux.max(0.01).ln() - dark.ln()) / (bright.ln() - dark.ln())).clamp(0.0, 1.0);
+    let base = floor + (100.0 - floor) * t;
+    (100.0 - (100.0 - base) * c.strength).clamp(floor, 100.0)
 }
 
-fn parse_nmcli(text: &str) -> Scan {
-    let mut scan = Scan::new();
+// ---------- Wi-Fi ----------
+#[derive(Clone, Debug, PartialEq)]
+struct Ap {
+    bssid: String,
+    ssid: String,
+    freq: i64,
+    signal: i64,
+    connected: bool,
+}
+
+fn valid_bssid(s: &str) -> bool {
+    s.len() == 17 && s.split(':').count() == 6 && s.split(':').all(|o| o.len() == 2 && o.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// One line of `nmcli -t` output: fields are separated by ':', and a ':' or '\'
+/// inside a field is escaped with '\'.
+fn split_terse(line: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    fields.last_mut().unwrap().push(n);
+                }
+            }
+            ':' => fields.push(String::new()),
+            _ => fields.last_mut().unwrap().push(c),
+        }
+    }
+    fields
+}
+
+/// Parses `nmcli -t -f IN-USE,BSSID,SIGNAL,FREQ,SSID dev wifi list`, strongest first.
+fn parse_aps(text: &str) -> Vec<Ap> {
+    let mut by_bssid: HashMap<String, Ap> = HashMap::new();
     for line in text.lines() {
-        // nmcli escapes the colons inside the BSSID: 02\:00\:5E\:10\:20\:30:85
-        let line = line.replace("\\:", "-");
-        if let Some((bssid, sig)) = line.rsplit_once(':') {
-            if let Ok(sig) = sig.parse::<i64>() {
-                let b = bssid.replace('-', ":");
-                let e = scan.entry(b).or_insert(0);
-                *e = (*e).max(sig);
+        let f = split_terse(line);
+        if f.len() < 5 {
+            continue;
+        }
+        let bssid = f[1].to_ascii_uppercase();
+        let Ok(signal) = f[2].trim().parse::<i64>() else { continue };
+        if !valid_bssid(&bssid) {
+            continue;
+        }
+        let ap = Ap {
+            freq: f[3].split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0),
+            ssid: clean_text(&f[4], 32),
+            signal: signal.clamp(0, 100),
+            connected: f[0].trim() == "*",
+            bssid: bssid.clone(),
+        };
+        match by_bssid.get(&bssid) {
+            Some(old) if old.signal >= ap.signal => {}
+            _ => {
+                by_bssid.insert(bssid, ap);
             }
         }
     }
-    scan
+    let mut aps: Vec<Ap> = by_bssid.into_values().collect();
+    aps.sort_by(|a, b| b.signal.cmp(&a.signal).then(a.bssid.cmp(&b.bssid)));
+    aps
 }
 
-fn load_prints() -> Prints {
-    fs::read_to_string(prints_path())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
-}
-
-fn distance(a: &Scan, b: &Scan, min_signal: i64) -> f64 {
-    let mut keys: Vec<&String> = a.iter().chain(b.iter()).filter(|(_, v)| **v >= min_signal).map(|(k, _)| k).collect();
-    keys.sort();
-    keys.dedup();
-    if keys.is_empty() {
-        return 999.0;
+fn wifi_scan(rescan: bool) -> Result<Vec<Ap>, String> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "IN-USE,BSSID,SIGNAL,FREQ,SSID", "dev", "wifi", "list", "--rescan"])
+        .arg(if rescan { "yes" } else { "auto" })
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run nmcli: {e}"))?;
+    if !out.status.success() {
+        return Err(clean_text(String::from_utf8_lossy(&out.stderr).trim(), 200));
     }
-    let sum: i64 = keys.iter().map(|k| (a.get(*k).unwrap_or(&0) - b.get(*k).unwrap_or(&0)).abs()).sum();
-    sum as f64 / keys.len() as f64
+    Ok(parse_aps(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// (in_office, nearest label, distance)
-fn classify(scan: &Scan, conf: &Config, prints: &Prints) -> (bool, String, f64) {
-    let mut best = ("away".to_string(), 999.0);
-    for (label, samples) in prints {
-        for s in samples {
-            let d = distance(scan, s, conf.min_signal);
-            if d < best.1 {
-                best = (label.clone(), d);
-            }
+fn band(freq: i64) -> &'static str {
+    match freq {
+        f if f >= 5925 => "6 GHz",
+        f if f >= 4900 => "5 GHz",
+        f if f > 0 => "2.4 GHz",
+        _ => "",
+    }
+}
+
+/// One radio often broadcasts several networks. Vendors vary the first bytes of the
+/// address per network, so group by channel and the last two bytes.
+fn group_aps(aps: &[Ap]) -> Vec<Vec<&Ap>> {
+    let key = |a: &Ap| (a.freq, a.bssid[12..].to_string());
+    let mut groups: Vec<Vec<&Ap>> = Vec::new();
+    for ap in aps {
+        match groups.iter_mut().find(|g| key(g[0]) == key(ap)) {
+            Some(g) => g.push(ap),
+            None => groups.push(vec![ap]),
         }
     }
-    let here = if prints.contains_key("away") {
-        best.0 == "office"
-    } else {
-        best.0 == "office" && best.1 <= conf.office_threshold
-    };
-    (here, best.0, best.1)
+    groups
 }
 
-// ---------- Home Assistant ----------
+/// The networks on the same radio as `room_ap`. The one you're connected to can report a
+/// stale signal while its siblings are measured afresh by each scan, so the room check
+/// uses the strongest of them.
+fn room_radio<'a>(aps: &'a [Ap], room_ap: &str) -> Vec<&'a Ap> {
+    if !valid_bssid(room_ap) {
+        return Vec::new();
+    }
+    let tail = &room_ap[12..];
+    let freq = aps.iter().find(|a| a.bssid == room_ap).map(|a| a.freq);
+    aps.iter().filter(|a| &a.bssid[12..] == tail && freq.is_none_or(|f| a.freq == f)).collect()
+}
+
+fn group_json(g: &[&Ap]) -> Value {
+    let mut names: Vec<&str> = Vec::new();
+    for a in g {
+        if !a.ssid.is_empty() && !names.contains(&a.ssid.as_str()) {
+            names.push(&a.ssid);
+        }
+    }
+    json!({
+        "bssid": g[0].bssid,
+        "bssids": g.iter().map(|a| a.bssid.as_str()).collect::<Vec<_>>(),
+        "short": &g[0].bssid[12..],
+        "name": clean_text(&names.join(", "), 64),
+        "band": band(g[0].freq),
+        "signal": g.iter().map(|a| a.signal).max().unwrap_or(0),
+        "connected": g.iter().any(|a| a.connected),
+    })
+}
+
+// ---------- Light: the laptop's own sensor ----------
+struct Reading {
+    lux: f64,
+    /// The sensor or entity it came from
+    from: String,
+}
+
+struct Als {
+    name: String,
+    value: PathBuf,
+    scale: f64,
+    offset: f64,
+}
+
+fn read_f64(p: &Path) -> Option<f64> {
+    fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+/// The first IIO device with an illuminance channel (or the one named `want`).
+fn find_als(base: &Path, want: &str) -> Option<Als> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(base).ok()?.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let id = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let name = fs::read_to_string(dir.join("name")).map(|s| clean_text(s.trim(), 64)).unwrap_or_default();
+        if !want.is_empty() && want != name && want != id {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut files: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|f| f.starts_with("in_illuminance"))
+            .collect();
+        files.sort();
+        // A processed (_input) channel is already in lux; a raw one needs scale and offset.
+        let pick = files.iter().find(|f| f.ends_with("_input")).or_else(|| files.iter().find(|f| f.ends_with("_raw")));
+        let Some(file) = pick else { continue };
+        let (scale, offset) = match file.strip_suffix("_raw") {
+            Some(stem) => {
+                let num = |suffix: &str, default: f64| {
+                    [format!("{stem}{suffix}"), format!("in_illuminance{suffix}")]
+                        .iter()
+                        .find_map(|n| read_f64(&dir.join(n)))
+                        .unwrap_or(default)
+                };
+                (num("_scale", 1.0), num("_offset", 0.0))
+            }
+            None => (1.0, 0.0),
+        };
+        return Some(Als { name: if name.is_empty() { id } else { name }, value: dir.join(file), scale, offset });
+    }
+    None
+}
+
+/// Every IIO device with an illuminance channel, with its current reading.
+fn list_als(base: &Path) -> Vec<Value> {
+    let Ok(entries) = fs::read_dir(base) else { return Vec::new() };
+    let mut ids: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    ids.sort();
+    ids.iter()
+        .filter_map(|id| {
+            let als = find_als(base, id)?;
+            let lux = read_f64(&als.value).map(|v| ((v + als.offset) * als.scale).max(0.0));
+            Some(json!({"id": id, "name": als.name, "lux": lux}))
+        })
+        .collect()
+}
+
+fn read_als(base: &Path, want: &str) -> Result<Reading, String> {
+    let als = find_als(base, want).ok_or_else(|| {
+        if want.is_empty() {
+            "no ambient light sensor found on this laptop".to_string()
+        } else {
+            format!("light sensor {want} not found")
+        }
+    })?;
+    let v = read_f64(&als.value).ok_or_else(|| format!("can't read {}", als.value.display()))?;
+    Ok(Reading { lux: ((v + als.offset) * als.scale).max(0.0), from: als.name })
+}
+
+// ---------- Light: Home Assistant ----------
 /// homeassistant.local goes through mDNS, and a lookup can stall for seconds while
 /// one address family never answers. Look a name up once, reuse it for ten minutes,
 /// and fall back to the last good answer if a fresh lookup fails.
@@ -258,23 +468,93 @@ impl DnsCache {
     }
 }
 
-fn read_lux(agent: &ureq::Agent, conf: &Config, token: &str) -> Result<f64, String> {
-    if conf.lux_entity.is_empty() {
-        return Err("no lux sensor set. Run: roomlux set lux_entity sensor.your_lux_sensor".into());
-    }
+fn ha_agent() -> (ureq::Agent, DnsCache) {
+    let dns = DnsCache::default();
+    let resolver = dns.clone();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(8))
+        .resolver(move |netloc: &str| resolver.resolve(netloc))
+        .build();
+    (agent, dns)
+}
+
+fn read_token() -> String {
+    fs::read_to_string(token_path()).unwrap_or_default().trim().to_string()
+}
+
+fn valid_entity(s: &str) -> bool {
+    let part = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    s.len() <= 255 && s.split_once('.').is_some_and(|(domain, name)| part(domain) && part(name))
+}
+
+fn ha_get(agent: &ureq::Agent, conf: &Config, token: &str, path: &str) -> Result<ureq::Response, String> {
     if token.is_empty() {
-        return Err(format!("no Home Assistant token in {}", token_path().display()));
+        return Err("no Home Assistant token saved".into());
     }
-    let url = format!("{}/api/states/{}", conf.ha_url, conf.lux_entity);
-    let v: Value = agent
-        .get(&url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .call()
-        .map_err(|e| e.to_string())?
+    let url = format!("{}{path}", conf.ha_url.trim_end_matches('/'));
+    agent.get(&url).set("Authorization", &format!("Bearer {token}")).call().map_err(|e| match e {
+        ureq::Error::Status(401 | 403, _) => "Home Assistant didn't accept the token".to_string(),
+        ureq::Error::Status(404, _) => "not found in Home Assistant".to_string(),
+        ureq::Error::Status(code, _) => format!("Home Assistant answered {code}"),
+        ureq::Error::Transport(t) => {
+            use ureq::ErrorKind as K;
+            let why = match t.kind() {
+                K::Dns => "couldn't find its address",
+                K::ConnectionFailed => "nothing answered",
+                K::InvalidUrl => "the address isn't a web address",
+                K::UnknownScheme => "use an http:// address",
+                K::Io => "the connection dropped",
+                _ => "network error",
+            };
+            format!("can't reach Home Assistant: {why}")
+        }
+    })
+}
+
+fn read_ha(agent: &ureq::Agent, conf: &Config, token: &str) -> Result<Reading, String> {
+    if conf.lux_entity.is_empty() {
+        return Err("no Home Assistant sensor chosen".into());
+    }
+    let v: Value = ha_get(agent, conf, token, &format!("/api/states/{}", conf.lux_entity))
+        .map_err(|e| if e.starts_with("not found") { format!("Home Assistant has no {}", conf.lux_entity) } else { e })?
         .into_json()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("unexpected answer from Home Assistant: {e}"))?;
     let state = v.get("state").and_then(Value::as_str).unwrap_or("");
-    state.parse::<f64>().map_err(|_| format!("sensor state is {state:?}"))
+    let lux = state.parse::<f64>().map_err(|_| format!("the sensor reads {:?}", clean_text(state, 30)))?;
+    Ok(Reading { lux: lux.max(0.0), from: conf.lux_entity.clone() })
+}
+
+/// Light sensors in Home Assistant: anything measuring illuminance.
+fn ha_sensors(agent: &ureq::Agent, conf: &Config, token: &str) -> Result<Vec<Value>, String> {
+    let resp = ha_get(agent, conf, token, "/api/states")?;
+    let v: Value = serde_json::from_reader(resp.into_reader().take(32 << 20))
+        .map_err(|e| format!("unexpected answer from Home Assistant: {e}"))?;
+    let states = v.as_array().ok_or("unexpected answer from Home Assistant")?;
+    let mut out: Vec<Value> = states
+        .iter()
+        .filter_map(|s| {
+            let id = s["entity_id"].as_str().filter(|id| valid_entity(id))?;
+            let a = &s["attributes"];
+            let lux_like = a["device_class"].as_str() == Some("illuminance")
+                || matches!(a["unit_of_measurement"].as_str(), Some("lx" | "lux"));
+            if !lux_like {
+                return None;
+            }
+            let lux = s["state"].as_str().and_then(|x| x.parse::<f64>().ok());
+            Some(json!({"entity_id": id, "name": clean_text(a["friendly_name"].as_str().unwrap_or(id), 60), "lux": lux}))
+        })
+        .collect();
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    out.truncate(100);
+    Ok(out)
+}
+
+fn read_lux(agent: &ureq::Agent, conf: &Config) -> Result<Reading, String> {
+    if conf.source == "homeassistant" {
+        read_ha(agent, conf, &read_token())
+    } else {
+        read_als(Path::new(IIO_DIR), &conf.sensor_name)
+    }
 }
 
 // ---------- Backlight ----------
@@ -317,35 +597,13 @@ fn read_int(p: &Path) -> i64 {
     fs::read_to_string(p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
 
-fn base_ceiling(lux: f64, curve: &[[f64; 2]]) -> f64 {
-    if curve.is_empty() {
-        return 100.0;
-    }
-    let x = (lux.max(0.0) + 1.0).log10();
-    let pts: Vec<(f64, f64)> = curve.iter().map(|[l, p]| ((l + 1.0).log10(), *p)).collect();
-    if x <= pts[0].0 {
-        return pts[0].1;
-    }
-    for w in pts.windows(2) {
-        let ((x0, p0), (x1, p1)) = (w[0], w[1]);
-        if x <= x1 {
-            return p0 + (p1 - p0) * (x - x0) / (x1 - x0);
-        }
-    }
-    pts[pts.len() - 1].1
-}
-
-fn apply_strength(base: f64, strength: f64, floor: f64) -> f64 {
-    (100.0 - (100.0 - base) * strength).clamp(floor, 100.0)
-}
-
 // ---------- Service ----------
 enum Event {
     Idle(bool),
-    /// `roomlux set` changed the config: wake now instead of on the next tick
+    /// A setting, the token or live mode changed: wake now instead of on the next tick
     Reload,
-    Scan(bool, String, f64),
-    Lux(Result<f64, String>),
+    Wifi(Result<Vec<Ap>, String>),
+    Lux(Result<Reading, String>),
     Quit,
 }
 
@@ -356,22 +614,40 @@ struct Fade {
     secs: f64,
 }
 
+fn kick(k: &Option<Sender<()>>) {
+    if let Some(k) = k {
+        let _ = k.send(());
+    }
+}
+
 struct Service {
     bl: Backlight,
     conf: Config,
     mtime: Option<SystemTime>,
-    /// tells the lux thread whether to poll fast (dimming active) or slowly
-    lux_active: Arc<AtomicBool>,
+    lux_rate: Arc<AtomicU8>,
+    wifi_rate: Arc<AtomicU8>,
     lux_kick: Option<Sender<()>>,
-    in_office: bool,
+    wifi_kick: Option<Sender<()>>,
+    /// The widget is open: scan and read light quickly
+    live: bool,
+    // room
+    scanned: bool,
+    aps: Vec<Ap>,
+    wifi_error: Option<String>,
+    signal: Option<i64>,
+    in_room: bool,
     pending: Option<bool>,
     streak: u32,
-    first_scan: bool,
-    nearest: String,
-    dist: f64,
+    /// Take the next judgement without waiting for confirmation (start, settings changed)
+    adopt_next: bool,
+    // light
     lux: Option<f64>,
     lux_avg: Option<f64>,
-    ha_ok: Option<bool>,
+    lux_at: Option<Instant>,
+    lux_ok: Option<bool>,
+    lux_error: Option<String>,
+    lux_from: String,
+    // brightness
     user_pct: f64,
     expected: i64,
     override_cap: Option<f64>,
@@ -401,17 +677,25 @@ impl Service {
         Service {
             mtime: conf_mtime(),
             conf,
-            lux_active: Arc::new(AtomicBool::new(false)),
+            lux_rate: Arc::new(AtomicU8::new(SLOW)),
+            wifi_rate: Arc::new(AtomicU8::new(SLOW)),
             lux_kick: None,
-            in_office: false,
+            wifi_kick: None,
+            live: false,
+            scanned: false,
+            aps: Vec::new(),
+            wifi_error: None,
+            signal: None,
+            in_room: false,
             pending: None,
             streak: 0,
-            first_scan: true,
-            nearest: "away".into(),
-            dist: 999.0,
+            adopt_next: true,
             lux: None,
             lux_avg: None,
-            ha_ok: None,
+            lux_at: None,
+            lux_ok: None,
+            lux_error: None,
+            lux_from: String::new(),
             user_pct,
             expected: cur,
             override_cap: None,
@@ -425,95 +709,123 @@ impl Service {
         }
     }
 
-    fn on_scan(&mut self, here: bool, label: String, dist: f64) {
-        self.nearest = label;
-        self.dist = dist;
-        if self.conf.location != "auto" {
+    /// Whether the light should be applied here: anywhere, or only in the room.
+    fn here(&self) -> bool {
+        !self.conf.room_only || self.in_room
+    }
+
+    fn on_wifi(&mut self, result: Result<Vec<Ap>, String>) {
+        match result {
+            Ok(aps) => {
+                self.aps = aps;
+                self.scanned = true;
+                self.wifi_error = None;
+            }
+            Err(e) => {
+                if self.wifi_error.as_ref() != Some(&e) {
+                    log(format!("wifi scan failed: {e}"));
+                }
+                self.wifi_error = Some(e);
+            }
+        }
+        self.judge_room();
+    }
+
+    fn judge_room(&mut self) {
+        if self.conf.room_ap.is_empty() {
+            self.signal = None;
+            self.in_room = false;
             return;
         }
-        if self.first_scan {
-            self.first_scan = false;
-            self.in_office = here;
-            log(format!("{} (nearest {}, distance {:.1})", if here { "in the office" } else { "not in the office" }, self.nearest, dist));
+        if !self.scanned {
             return;
         }
-        if here != self.in_office {
+        let s = room_radio(&self.aps, &self.conf.room_ap).iter().map(|a| a.signal).max().unwrap_or(0);
+        self.signal = Some(s);
+        let here = s >= self.conf.room_signal;
+        if self.adopt_next || !self.conf.room_only {
+            if self.conf.room_only && here != self.in_room {
+                log(format!("{} (signal {s})", if here { "in the room" } else { "not in the room" }));
+            }
+            self.adopt_next = false;
+            self.in_room = here;
+            self.pending = None;
+            self.streak = 0;
+            return;
+        }
+        if here != self.in_room {
             self.streak = if self.pending == Some(here) { self.streak + 1 } else { 1 };
             self.pending = Some(here);
-            if self.streak >= self.conf.confirm_checks {
-                self.in_office = here;
+            if self.streak >= self.conf.confirm_checks.max(1) {
+                self.in_room = here;
+                self.pending = None;
                 self.streak = 0;
-                log(format!("{} (nearest {}, distance {:.1})", if here { "entered office" } else { "left office" }, self.nearest, dist));
+                log(format!("{} (signal {s})", if here { "entered the room" } else { "left the room" }));
             }
         } else {
+            self.pending = None;
             self.streak = 0;
         }
     }
 
-    fn apply_forced_location(&mut self) {
-        match self.conf.location.as_str() {
-            "office" | "away" => {
-                let here = self.conf.location == "office";
-                if here != self.in_office {
-                    self.in_office = here;
-                    log(format!("location forced to {}", self.conf.location));
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn lux_wanted_fast(&self) -> bool {
-        self.conf.enabled && self.in_office && !self.idle
+        self.conf.enabled && self.here() && !self.idle
     }
 
-    /// Keep the lux thread's polling rate in step; wake it as soon as dimming becomes active.
-    fn update_lux_activity(&mut self) {
-        let fast = self.lux_wanted_fast();
-        if self.lux_active.swap(fast, Ordering::Relaxed) != fast && fast {
-            if let Some(k) = &self.lux_kick {
-                let _ = k.send(());
-            }
+    /// Keep the worker threads' rates in step, and wake one when it should speed up.
+    fn update_rates(&mut self) {
+        let lux = if self.live { LIVE } else if self.lux_wanted_fast() { FAST } else { SLOW };
+        let wifi = if self.live { LIVE } else if self.conf.room_only { FAST } else { SLOW };
+        if self.lux_rate.swap(lux, Ordering::Relaxed) < lux {
+            kick(&self.lux_kick);
+        }
+        if self.wifi_rate.swap(wifi, Ordering::Relaxed) < wifi {
+            kick(&self.wifi_kick);
         }
     }
 
-    fn on_lux(&mut self, result: Result<f64, String>) {
+    fn on_lux(&mut self, result: Result<Reading, String>) {
         match result {
-            Ok(lux) => {
-                let a = (self.conf.poll_seconds / self.conf.lux_smoothing_seconds).min(1.0);
-                self.lux_avg = Some(match self.lux_avg {
-                    Some(avg) if self.lux_wanted_fast() => avg + a * (lux - avg),
-                    _ => lux,
+            Ok(r) => {
+                self.lux_avg = Some(match (self.lux_avg, self.lux_at) {
+                    (Some(avg), Some(at)) if self.lux_wanted_fast() => {
+                        let a = 1.0 - (-at.elapsed().as_secs_f64() / self.conf.lux_smoothing_seconds.max(1.0)).exp();
+                        avg + a * (r.lux - avg)
+                    }
+                    _ => r.lux,
                 });
-                if self.ha_ok != Some(true) {
-                    log(format!("home assistant ok, lux {lux:.1}"));
+                self.lux_at = Some(Instant::now());
+                if self.lux_ok != Some(true) || self.lux_from != r.from {
+                    log(format!("light from {}: {:.1} lx", r.from, r.lux));
                 }
-                self.ha_ok = Some(true);
-                self.lux = Some(lux);
+                self.lux_ok = Some(true);
+                self.lux = Some(r.lux);
+                self.lux_from = r.from;
+                self.lux_error = None;
             }
             Err(e) => {
-                if self.ha_ok != Some(false) {
-                    log(format!("home assistant unavailable: {e}"));
+                if self.lux_error.as_ref() != Some(&e) {
+                    log(format!("no light reading: {e}"));
                 }
-                self.ha_ok = Some(false);
+                self.lux_ok = Some(false);
                 self.lux = None;
+                self.lux_error = Some(e);
             }
         }
     }
 
-    /// (curve ceiling, applied ceiling) in percent, when lux dimming is active
-    fn ceiling(&self) -> Option<(f64, f64)> {
+    /// The brightness limit in percent, when light-based dimming is active
+    fn ceiling(&self) -> Option<f64> {
         let c = &self.conf;
-        if !(c.enabled && self.in_office && self.ha_ok == Some(true)) {
+        if !(c.enabled && self.here() && self.lux_ok == Some(true)) {
             return None;
         }
-        let base = base_ceiling(self.lux_avg?, &c.curve);
-        Some((base, apply_strength(base, c.strength, c.min_brightness)))
+        Some(ceiling_for(self.lux_avg?, c))
     }
 
     fn target_pct(&self) -> f64 {
         match (self.ceiling(), self.override_cap) {
-            (Some((_, cap)), None) => self.user_pct.min(cap),
+            (Some(cap), None) => self.user_pct.min(cap),
             _ => self.user_pct,
         }
     }
@@ -540,23 +852,52 @@ impl Service {
         }
     }
 
-    fn tick(&mut self) {
+    fn reload_if_changed(&mut self) {
         let m = conf_mtime();
-        if m != self.mtime {
-            self.mtime = m;
-            self.conf = load_conf();
-            log(format!(
-                "config: enabled {} strength {} fade {}s location {}",
-                self.conf.enabled, self.conf.strength, self.conf.fade_seconds, self.conf.location
-            ));
+        if m == self.mtime {
+            return;
         }
-        self.apply_forced_location();
-        self.update_lux_activity();
+        self.mtime = m;
+        let old = std::mem::replace(&mut self.conf, load_conf());
+        let c = &self.conf;
+        log(format!(
+            "config: {}, light from {}, {}, strength {}, dark {} lx, bright {} lx",
+            if c.enabled { "on" } else { "off" },
+            if c.source == "homeassistant" { "Home Assistant" } else { "the laptop's sensor" },
+            if c.room_only { "only in the room" } else { "anywhere" },
+            c.strength,
+            c.dark_lux,
+            c.bright_lux
+        ));
+        let source_changed =
+            old.source != c.source || old.ha_url != c.ha_url || old.lux_entity != c.lux_entity || old.sensor_name != c.sensor_name;
+        let room_changed = old.room_ap != c.room_ap || old.room_signal != c.room_signal || old.room_only != c.room_only;
+        if source_changed {
+            self.lux = None;
+            self.lux_avg = None;
+            self.lux_ok = None;
+            self.lux_error = None;
+            kick(&self.lux_kick);
+        }
+        if room_changed {
+            self.adopt_next = true;
+            self.judge_room();
+        }
+    }
+
+    fn tick(&mut self) {
+        self.reload_if_changed();
+        self.live = fs::metadata(live_path())
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(LIVE_SECONDS));
+        self.update_rates();
         let tol = (self.bl.max / 100).max(2);
         let cur = self.bl.get();
 
         // Idle transitions requested by hypridle
-        let want_idle = self.idle_requested && !stay_awake_path().exists();
+        let want_idle = self.idle_requested && self.conf.idle_dim && !stay_awake_path().exists();
         if want_idle != self.idle {
             self.idle = want_idle;
             log(if want_idle { "idle" } else { "active" });
@@ -580,16 +921,16 @@ impl Service {
             self.fade = None;
             self.user_pct = self.bl.pct(cur);
             self.expected = cur;
-            self.override_cap = self.ceiling().map(|(_, cap)| cap).filter(|cap| self.user_pct > cap + 1.0);
+            self.override_cap = self.ceiling().filter(|cap| self.user_pct > cap + 1.0);
             log(format!(
                 "manual change to {:.0}%{}",
                 self.user_pct,
-                if self.override_cap.is_some() { " (above the ceiling: leaving it)" } else { "" }
+                if self.override_cap.is_some() { " (above the limit: leaving it)" } else { "" }
             ));
             return;
         }
 
-        let cap = self.ceiling().map(|(_, c)| c);
+        let cap = self.ceiling();
         if let Some(oc) = self.override_cap {
             if cap.is_none_or(|c| (c - oc).abs() >= 10.0) {
                 self.override_cap = None;
@@ -611,23 +952,32 @@ impl Service {
     }
 
     fn write_status(&mut self) {
+        let c = &self.conf;
         let ceil = self.ceiling();
         let target = self.target_pct();
         let round1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
-        let s = json!({
-            "enabled": self.conf.enabled,
-            "location": self.conf.location,
-            "strength": self.conf.strength,
-            "fade_seconds": self.conf.fade_seconds,
-            "in_office": self.in_office,
-            "nearest": self.nearest,
-            "distance": (self.dist * 10.0).round() / 10.0,
-            "learned": prints_path().exists(),
-            "ha_ok": self.ha_ok,
+        let groups = group_aps(&self.aps);
+        let radio = room_radio(&self.aps, &c.room_ap);
+        let room_group = groups.iter().find(|g| radio.first().is_some_and(|r| g.iter().any(|a| a.bssid == r.bssid)));
+        // Every setting, so the widget can show and change them all, then what the service sees
+        let mut s = serde_json::to_value(c).unwrap_or_else(|_| json!({}));
+        let seen = json!({
+            "token_set": fs::metadata(token_path()).is_ok_and(|m| m.len() > 0),
+            "lux_ok": self.lux_ok,
             "lux": round1(self.lux),
             "lux_avg": round1(self.lux_avg),
-            "curve_ceiling": ceil.map(|(b, _)| b.round()),
-            "ceiling": ceil.map(|(_, c)| c.round()),
+            "lux_error": self.lux_error,
+            "lux_from": self.lux_from,
+            "room_group": room_group.map(|g| g[0].bssid.as_str()),
+            "room_ap_name": room_group.map(|g| group_json(g)["name"].clone()),
+            "signal": self.signal,
+            "in_room": self.in_room,
+            "here": self.here(),
+            "wifi_error": self.wifi_error,
+            "aps": if self.live { groups.iter().take(16).map(|g| group_json(g)).collect::<Vec<_>>() } else { Vec::new() },
+            "live": self.live,
+            "limit_for_light": self.lux_avg.map(|l| ceiling_for(l, c).round()),
+            "ceiling": ceil.map(f64::round),
             "your_level": self.user_pct.round(),
             "target": target.round(),
             "brightness": self.bl.pct(self.bl.get()).round(),
@@ -636,6 +986,9 @@ impl Service {
             "idle": self.idle,
             "fading": self.fade.is_some(),
         });
+        if let (Some(all), Value::Object(seen)) = (s.as_object_mut(), seen) {
+            all.extend(seen);
+        }
         let changed = self.last_status.as_ref() != Some(&s);
         // During a fade the brightness changes every frame; a few updates a second is plenty
         if changed && (self.fade.is_none() || self.last_write.elapsed() >= Duration::from_millis(250)) {
@@ -661,18 +1014,16 @@ impl Service {
 
     fn run(mut self) {
         let _ = fs::write(pid_path(), std::process::id().to_string());
-        if self.conf.lux_entity.is_empty() {
-            log("starting; no lux sensor set yet (roomlux set lux_entity sensor.xxx)");
-        } else {
-            log(format!("starting; lux from {}", self.conf.lux_entity));
-        }
+        log("starting");
         let (tx, rx) = mpsc::channel::<Event>();
         spawn_signal_thread(tx.clone());
-        spawn_wifi_thread(tx.clone());
-        let (kick_tx, kick_rx) = mpsc::channel::<()>();
-        self.lux_kick = Some(kick_tx);
-        self.update_lux_activity();
-        spawn_lux_thread(tx, self.lux_active.clone(), kick_rx);
+        let (lux_kick, lux_rx) = mpsc::channel::<()>();
+        let (wifi_kick, wifi_rx) = mpsc::channel::<()>();
+        self.lux_kick = Some(lux_kick);
+        self.wifi_kick = Some(wifi_kick);
+        self.update_rates();
+        spawn_lux_thread(tx.clone(), self.lux_rate.clone(), lux_rx);
+        spawn_wifi_thread(tx, self.wifi_rate.clone(), wifi_rx);
         loop {
             self.tick();
             self.write_status();
@@ -686,8 +1037,9 @@ impl Service {
             while let Some(e) = ev.take() {
                 match e {
                     Event::Idle(b) => self.idle_requested = b,
-                    Event::Reload => {} // tick() notices the new config mtime
-                    Event::Scan(here, label, d) => self.on_scan(here, label, d),
+                    // tick() notices a new config or live mode; the token is read on each poll
+                    Event::Reload => kick(&self.lux_kick),
+                    Event::Wifi(result) => self.on_wifi(result),
                     Event::Lux(result) => self.on_lux(result),
                     Event::Quit => {
                         self.shutdown();
@@ -732,47 +1084,61 @@ fn spawn_signal_thread(tx: Sender<Event>) {
     });
 }
 
-/// nmcli can take a moment; scanning in its own thread keeps fades smooth.
-fn spawn_wifi_thread(tx: Sender<Event>) {
+/// Waits `secs` or until kicked. Extra kicks that piled up count as one.
+/// Returns false when the service has gone.
+fn wait_or_kick(kick: &Receiver<()>, secs: f64) -> bool {
+    match kick.recv_timeout(Duration::from_secs_f64(secs.max(0.5))) {
+        Err(RecvTimeoutError::Disconnected) => false,
+        _ => {
+            while kick.try_recv().is_ok() {}
+            true
+        }
+    }
+}
+
+/// nmcli can take a couple of seconds; scanning in its own thread keeps fades smooth.
+/// Scans only when needed: for the room check, or quickly while the widget is open.
+fn spawn_wifi_thread(tx: Sender<Event>, rate: Arc<AtomicU8>, kick: Receiver<()>) {
     thread::spawn(move || loop {
-        let conf = load_conf();
-        let result = match wifi_scan("auto") {
-            Ok(scan) => classify(&scan, &conf, &load_prints()),
-            Err(e) => {
-                log(format!("wifi check failed: {e}"));
-                (false, "error".into(), 999.0)
+        let r = rate.load(Ordering::Relaxed);
+        if r != SLOW {
+            // A forced rescan can be refused right after another; fall back to the cached list.
+            let result = wifi_scan(r == LIVE).or_else(|_| wifi_scan(false));
+            if tx.send(Event::Wifi(result)).is_err() {
+                break;
             }
+        }
+        let secs = match rate.load(Ordering::Relaxed) {
+            SLOW => 3600.0,
+            FAST => load_conf().wifi_check_seconds.max(10.0),
+            _ => LIVE_SCAN_GAP,
         };
-        if tx.send(Event::Scan(result.0, result.1, result.2)).is_err() {
+        if !wait_or_kick(&kick, secs) {
             break;
         }
-        thread::sleep(Duration::from_secs_f64(conf.wifi_check_seconds.max(10.0)));
     });
 }
 
-/// Home Assistant requests run here so a slow or unreachable server never stalls
-/// fades or setting changes. Polls every `poll_seconds` while dimming is active,
-/// every `idle_poll_seconds` otherwise, and right away when the main loop kicks it.
-fn spawn_lux_thread(tx: Sender<Event>, fast: Arc<AtomicBool>, kick: Receiver<()>) {
+/// Light readings run here so a slow or unreachable Home Assistant never stalls fades
+/// or setting changes.
+fn spawn_lux_thread(tx: Sender<Event>, rate: Arc<AtomicU8>, kick: Receiver<()>) {
     thread::spawn(move || {
-        let dns = DnsCache::default();
-        let resolver = dns.clone();
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(8))
-            .resolver(move |netloc: &str| resolver.resolve(netloc))
-            .build();
+        let (agent, dns) = ha_agent();
         loop {
             let conf = load_conf();
-            let token = fs::read_to_string(token_path()).unwrap_or_default().trim().to_string();
-            let result = read_lux(&agent, &conf, &token);
+            let result = read_lux(&agent, &conf);
             if result.is_err() {
                 dns.expire();
             }
             if tx.send(Event::Lux(result)).is_err() {
                 break;
             }
-            let every = if fast.load(Ordering::Relaxed) { conf.poll_seconds } else { conf.idle_poll_seconds };
-            if let Err(RecvTimeoutError::Disconnected) = kick.recv_timeout(Duration::from_secs_f64(every.max(1.0))) {
+            let secs = match rate.load(Ordering::Relaxed) {
+                SLOW => conf.idle_poll_seconds,
+                FAST => conf.poll_seconds,
+                _ => LIVE_LUX_SECONDS,
+            };
+            if !wait_or_kick(&kick, secs.max(1.0)) {
                 break;
             }
         }
@@ -792,6 +1158,13 @@ extern "C" {
     fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
+/// Wake the service so it applies a change now.
+fn notify_service() {
+    if let Some(pid) = service_pid() {
+        unsafe { libc_kill(pid, signal_hook::consts::SIGHUP) };
+    }
+}
+
 fn idle_cmd(go_idle: bool) {
     use signal_hook::consts::{SIGUSR1, SIGUSR2};
     if let Some(pid) = service_pid() {
@@ -804,7 +1177,7 @@ fn idle_cmd(go_idle: bool) {
         let _ = Command::new("brightnessctl").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status();
     };
     if go_idle {
-        if stay_awake_path().exists() || mark.exists() {
+        if !load_conf().idle_dim || stay_awake_path().exists() || mark.exists() {
             return;
         }
         bctl(&["-q", "-s"]);
@@ -816,61 +1189,101 @@ fn idle_cmd(go_idle: bool) {
     }
 }
 
-fn set_cmd(key: &str, value: &str) -> Result<(), String> {
-    let v: Value = match key {
-        "enabled" => match value.to_lowercase().as_str() {
-            "true" | "on" | "1" => json!(true),
-            "false" | "off" | "0" => json!(false),
-            _ => return Err("use true or false".into()),
+fn fmt_lux(lux: f64) -> String {
+    if lux < 10.0 {
+        format!("{:.1}", lux)
+    } else {
+        format!("{:.0}", lux)
+    }
+}
+
+/// Checks a value for a setting and returns it as it will be stored.
+fn parse_setting(key: &str, value: &str, conf: &Config) -> Result<Value, String> {
+    let boolean = |v: &str| match v.to_lowercase().as_str() {
+        "true" | "on" | "1" | "yes" => Ok(json!(true)),
+        "false" | "off" | "0" | "no" => Ok(json!(false)),
+        _ => Err("use true or false".to_string()),
+    };
+    match key {
+        "enabled" | "room_only" | "idle_dim" => boolean(value),
+        "source" => match value {
+            "sensor" | "homeassistant" => Ok(json!(value)),
+            _ => Err("use sensor (the laptop's own) or homeassistant".into()),
         },
-        "location" => match value {
-            "auto" | "office" | "away" => json!(value),
-            _ => return Err("use auto, office, or away".into()),
-        },
-        "lux_entity" => {
-            let ok = value.split_once('.').is_some_and(|(domain, name)| {
-                let id = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-                id(domain) && id(name)
-            });
-            if !ok {
-                return Err("use a Home Assistant entity id, like sensor.office_illuminance".into());
+        "sensor_name" => {
+            if value == "auto" || value.is_empty() {
+                Ok(json!(""))
+            } else if value.len() <= 64 && value.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c)) {
+                Ok(json!(value))
+            } else {
+                Err("use an IIO device name (like als or iio:device0), or auto".into())
             }
-            json!(value)
         }
         "ha_url" => {
-            if value.starts_with("https://") {
-                return Err("https isn't supported; use Home Assistant's local http address".into());
+            let v = value.trim().trim_end_matches('/');
+            if v.starts_with("https://") {
+                Err("https isn't supported; use Home Assistant's local http address".into())
+            } else if !v.starts_with("http://") || v.len() <= 7 || v.len() > 200 || v.contains(char::is_whitespace) {
+                Err("use an address like http://homeassistant.local:8123".into())
+            } else {
+                Ok(json!(v))
             }
-            if !value.starts_with("http://") || value.contains(char::is_whitespace) {
-                return Err("use a URL like http://homeassistant.local:8123".into());
+        }
+        "lux_entity" => {
+            if valid_entity(value) {
+                Ok(json!(value))
+            } else {
+                Err("use a Home Assistant entity id, like sensor.office_illuminance".into())
             }
-            json!(value.trim_end_matches('/'))
+        }
+        "room_ap" => {
+            let v = value.to_ascii_uppercase();
+            if v == "NONE" || v.is_empty() {
+                Ok(json!(""))
+            } else if valid_bssid(&v) {
+                Ok(json!(v))
+            } else {
+                Err("use an access point address like 6C:63:F8:00:00:01 (see roomlux wifi), or none".into())
+            }
         }
         _ => {
             let (lo, hi, int) = match key {
                 "strength" => (0.0, 2.0, false),
                 "fade_seconds" => (0.0, 30.0, false),
+                "min_brightness" => (1.0, 100.0, true),
+                "dark_lux" => (0.0, 100_000.0, false),
+                "bright_lux" => (0.1, 200_000.0, false),
+                "room_signal" => (1.0, 100.0, true),
                 "idle_level" => (1.0, 100.0, true),
+                "idle_after" => (15.0, 3600.0, true),
                 "idle_fade_seconds" => (0.0, 10.0, false),
                 "wake_fade_seconds" => (0.0, 5.0, false),
-                "min_brightness" => (1.0, 100.0, true),
-                "lux_smoothing_seconds" => (5.0, 600.0, false),
-                _ => {
-                    return Err(format!(
-                        "can't set {key}. Settable: enabled, location, lux_entity, ha_url, strength, fade_seconds, \
-                         idle_level, idle_fade_seconds, wake_fade_seconds, min_brightness, lux_smoothing_seconds"
-                    ))
-                }
+                "poll_seconds" => (1.0, 300.0, false),
+                "idle_poll_seconds" => (5.0, 3600.0, false),
+                "wifi_check_seconds" => (10.0, 3600.0, false),
+                "lux_smoothing_seconds" => (1.0, 600.0, false),
+                "confirm_checks" => (1.0, 10.0, true),
+                "min_step_percent" => (0.0, 20.0, false),
+                _ => return Err(format!("there's no setting called {key}. Run roomlux help for the list")),
             };
-            let n: f64 = value.parse().map_err(|_| format!("{value} is not a number"))?;
-            let n = n.clamp(lo, hi);
-            if int {
-                json!(n.round() as i64)
-            } else {
-                json!((n * 100.0).round() / 100.0)
+            let n: f64 = value.trim().parse().map_err(|_| format!("{value} is not a number"))?;
+            if !n.is_finite() {
+                return Err(format!("{value} is not a number"));
             }
+            let n = n.clamp(lo, hi);
+            if key == "dark_lux" && n >= conf.bright_lux {
+                return Err(format!("{} lx is brighter than your bright level ({} lx)", fmt_lux(n), fmt_lux(conf.bright_lux)));
+            }
+            if key == "bright_lux" && n <= conf.dark_lux {
+                return Err(format!("{} lx is darker than your dark level ({} lx)", fmt_lux(n), fmt_lux(conf.dark_lux)));
+            }
+            Ok(if int { json!(n.round() as i64) } else { json!((n * 100.0).round() / 100.0) })
         }
-    };
+    }
+}
+
+fn set_cmd(key: &str, value: &str) -> Result<(), String> {
+    let v = parse_setting(key, value, &load_conf())?;
     let mut obj: Map<String, Value> = fs::read_to_string(conf_path())
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -879,36 +1292,50 @@ fn set_cmd(key: &str, value: &str) -> Result<(), String> {
     fs::create_dir_all(conf_dir()).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(&Value::Object(obj)).unwrap() + "\n";
     write_atomic(&conf_path(), &text).map_err(|e| e.to_string())?;
-    if let Some(pid) = service_pid() {
-        unsafe { libc_kill(pid, signal_hook::consts::SIGHUP) };
-    }
+    notify_service();
     println!("{key} = {v}");
     Ok(())
 }
 
-fn learn(label: &str, n: usize) -> Result<(), String> {
-    let mut prints = load_prints();
-    println!("Recording {n} Wi-Fi samples for '{label}'. Keep the laptop where it is.");
-    let mut samples = Vec::new();
-    for i in 0..n {
-        let s = wifi_scan("yes").map_err(|e| e.to_string())?;
-        let mut top: Vec<(&String, &i64)> = s.iter().collect();
-        top.sort_by(|a, b| b.1.cmp(a.1));
-        let top: Vec<String> = top.iter().take(3).map(|(b, v)| format!("{b} {v}")).collect();
-        println!("  sample {}/{n}: {} access points, strongest {}", i + 1, s.len(), top.join(", "));
-        samples.push(s);
-        if i + 1 < n {
-            thread::sleep(Duration::from_secs(10));
+fn calibrate(what: &str) -> Result<(), String> {
+    let st: Value = fs::read_to_string(status_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .ok_or("the roomlux service isn't running")?;
+    if what == "room" {
+        if st["room_ap"].as_str().unwrap_or("").is_empty() {
+            return Err("choose the room's access point first".into());
         }
+        let s = st["signal"].as_i64().filter(|s| *s > 0).ok_or("the room's access point isn't in range")?;
+        return set_cmd("room_signal", &(s - ROOM_EDGE_MARGIN).clamp(1, 100).to_string());
     }
-    let total = {
-        let entry = prints.entry(label.to_string()).or_default();
-        entry.extend(samples);
-        entry.len()
-    };
+    let lux = st["lux"].as_f64().ok_or("there's no light reading yet")?;
+    set_cmd(if what == "dark" { "dark_lux" } else { "bright_lux" }, &lux.to_string())
+}
+
+fn token_cmd(clear: bool) -> Result<(), String> {
+    if clear {
+        match fs::remove_file(token_path()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+        notify_service();
+        println!("Token removed.");
+        return Ok(());
+    }
+    let mut line = String::new();
+    io::stdin().lock().take(8192).read_line(&mut line).map_err(|e| e.to_string())?;
+    let token = line.trim();
+    if token.is_empty() {
+        return Err("no token given".into());
+    }
+    if token.len() > 4096 || !token.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("that doesn't look like a Home Assistant token".into());
+    }
     fs::create_dir_all(conf_dir()).map_err(|e| e.to_string())?;
-    write_atomic(&prints_path(), &serde_json::to_string(&prints).unwrap()).map_err(|e| e.to_string())?;
-    println!("Saved. '{label}' now has {total} samples.");
+    write_secret(&token_path(), token).map_err(|e| e.to_string())?;
+    notify_service();
+    println!("Token saved.");
     Ok(())
 }
 
@@ -937,45 +1364,35 @@ fn dispatch(a: &[&str]) -> Result<(), String> {
         }
         ["set", key, value] => set_cmd(key, value),
         ["toggle"] => set_cmd("enabled", if load_conf().enabled { "false" } else { "true" }),
-        ["learn", label @ ("office" | "away"), rest @ ..] => {
-            let n = match rest {
-                ["--samples", n] => n.parse().unwrap_or(6),
-                _ => 6,
-            };
-            learn(label, n)
+        ["calibrate", what @ ("dark" | "bright" | "room")] => calibrate(what),
+        ["token"] => token_cmd(false),
+        ["token", "--clear"] => token_cmd(true),
+        ["sensors"] => {
+            let (agent, _) = ha_agent();
+            let list = ha_sensors(&agent, &load_conf(), &read_token())?;
+            println!("{}", Value::Array(list));
+            Ok(())
         }
-        ["where"] => {
-            let prints = load_prints();
-            if prints.is_empty() {
-                Err("nothing learned yet. Run: roomlux learn office".into())
-            } else {
-                match wifi_scan("yes") {
-                    Ok(scan) => {
-                        let (here, label, d) = classify(&scan, &load_conf(), &prints);
-                        println!("{} (nearest: {label}, distance {d:.1})", if here { "In the office" } else { "Not in the office" });
-                        Ok(())
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
-            }
+        ["als"] => {
+            println!("{}", Value::Array(list_als(Path::new(IIO_DIR))));
+            Ok(())
+        }
+        ["wifi"] => {
+            let aps = wifi_scan(true).or_else(|_| wifi_scan(false))?;
+            let groups: Vec<Value> = group_aps(&aps).iter().map(|g| group_json(g)).collect();
+            println!("{}", serde_json::to_string_pretty(&groups).unwrap());
+            Ok(())
+        }
+        ["live"] => {
+            fs::write(live_path(), "").map_err(|e| e.to_string())?;
+            notify_service();
+            Ok(())
         }
         ["status"] => {
             match fs::read_to_string(status_path()) {
                 Ok(t) => print!("{t}"),
                 Err(_) => println!("Service not running."),
             }
-            Ok(())
-        }
-        ["forget", rest @ ..] => {
-            let mut prints = load_prints();
-            match rest {
-                [label] => {
-                    prints.remove(*label);
-                }
-                _ => prints.clear(),
-            }
-            write_atomic(&prints_path(), &serde_json::to_string(&prints).unwrap()).map_err(|e| e.to_string())?;
-            println!("Forgotten.");
             Ok(())
         }
         _ => {
@@ -990,42 +1407,121 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curve_interpolates_on_log_scale() {
-        let c = Config::default().curve;
-        assert_eq!(base_ceiling(0.0, &c), 10.0);
-        assert_eq!(base_ceiling(5000.0, &c), 100.0);
-        assert!((base_ceiling(150.0, &c) - 50.0).abs() < 0.01);
-        let mid = base_ceiling(262.0, &c);
-        assert!(mid > 60.0 && mid < 64.0, "{mid}");
+    fn ceiling_follows_dark_and_bright_on_a_log_scale() {
+        let c = Config { dark_lux: 10.0, bright_lux: 1000.0, min_brightness: 10.0, ..Config::default() };
+        assert_eq!(ceiling_for(0.0, &c), 10.0);
+        assert_eq!(ceiling_for(10.0, &c), 10.0);
+        assert_eq!(ceiling_for(1000.0, &c), 100.0);
+        assert_eq!(ceiling_for(50_000.0, &c), 100.0);
+        assert!((ceiling_for(100.0, &c) - 55.0).abs() < 0.01); // halfway in log terms
     }
 
     #[test]
     fn strength_scales_the_dimming() {
-        assert_eq!(apply_strength(62.0, 0.0, 5.0), 100.0);
-        assert_eq!(apply_strength(62.0, 1.0, 5.0), 62.0);
-        assert_eq!(apply_strength(62.0, 0.5, 5.0), 81.0);
-        assert_eq!(apply_strength(62.0, 2.0, 5.0), 24.0);
-        assert_eq!(apply_strength(10.0, 2.0, 5.0), 5.0); // floor
+        let c = |strength| Config { dark_lux: 10.0, bright_lux: 1000.0, min_brightness: 10.0, strength, ..Config::default() };
+        assert_eq!(ceiling_for(100.0, &c(0.0)), 100.0);
+        assert!((ceiling_for(100.0, &c(0.5)) - 77.5).abs() < 0.01);
+        assert!((ceiling_for(100.0, &c(2.0)) - 10.0).abs() < 0.01); // floored
     }
 
     #[test]
-    fn parses_nmcli_escaped_bssids() {
-        let s = parse_nmcli("02\\:00\\:5E\\:10\\:20\\:30:85\n02\\:00\\:5E\\:10\\:20\\:30:90\nbad line\n");
-        assert_eq!(s.len(), 1);
-        assert_eq!(s["02:00:5E:10:20:30"], 90);
+    fn copes_with_odd_calibration() {
+        let c = Config { dark_lux: 0.0, bright_lux: 0.0, min_brightness: 5.0, ..Config::default() };
+        let v = ceiling_for(0.5, &c);
+        assert!((5.0..=100.0).contains(&v));
     }
 
     #[test]
-    fn classifies_with_and_without_away_samples() {
-        let conf = Config::default();
-        let office: Scan = [("A".to_string(), 100), ("B".to_string(), 60)].into();
-        let lounge: Scan = [("A".to_string(), 50), ("B".to_string(), 90)].into();
-        let mut prints: Prints = [("office".to_string(), vec![office.clone()])].into();
-        assert!(classify(&office, &conf, &prints).0);
-        assert!(!classify(&lounge, &conf, &prints).0); // distance 40 > threshold 15
-        prints.insert("away".into(), vec![lounge.clone()]);
-        let near_office: Scan = [("A".to_string(), 80), ("B".to_string(), 70)].into();
-        assert!(classify(&near_office, &conf, &prints).0); // nearer office than lounge
-        assert_eq!(distance(&office, &office, 35), 0.0);
+    fn parses_nmcli_with_escapes() {
+        let text = "*:02\\:00\\:5E\\:10\\:20\\:30:70:5260 MHz:Home\n \
+                    :0A\\:00\\:5E\\:10\\:20\\:30:72:5260 MHz:Guest\\: net\n \
+                    :02\\:00\\:5E\\:10\\:20\\:30:60:5260 MHz:Home\n \
+                    :02\\:00\\:5E\\:10\\:99\\:99:40:2437 MHz:\n\
+                    garbage\n";
+        let aps = parse_aps(text);
+        assert_eq!(aps.len(), 3);
+        assert_eq!(aps[0].bssid, "0A:00:5E:10:20:30");
+        assert_eq!(aps[0].ssid, "Guest: net");
+        let home = aps.iter().find(|a| a.bssid == "02:00:5E:10:20:30").unwrap();
+        assert_eq!(home.signal, 70); // the stronger duplicate wins
+        assert!(home.connected);
+        assert_eq!(home.freq, 5260);
+    }
+
+    #[test]
+    fn groups_networks_on_one_radio() {
+        let aps = parse_aps(
+            "*:02\\:00\\:5E\\:10\\:20\\:30:70:5260 MHz:Home\n \
+             :0A\\:00\\:5E\\:10\\:20\\:30:72:5260 MHz:Guest\n \
+             :02\\:00\\:5E\\:10\\:20\\:31:50:2437 MHz:Home\n",
+        );
+        let groups = group_aps(&aps);
+        assert_eq!(groups.len(), 2);
+        let g = group_json(&groups[0]);
+        assert_eq!(g["name"], "Guest, Home");
+        assert_eq!(g["band"], "5 GHz");
+        assert_eq!(g["connected"], true);
+        assert_eq!(g["signal"], 72);
+    }
+
+    #[test]
+    fn room_signal_uses_the_whole_radio() {
+        let aps = parse_aps(
+            "*:02\\:00\\:5E\\:10\\:20\\:30:69:5260 MHz:Home\n \
+             :0A\\:00\\:5E\\:10\\:20\\:30:84:5260 MHz:Guest\n \
+             :06\\:00\\:5E\\:10\\:20\\:30:99:2437 MHz:Other band, same tail\n",
+        );
+        let radio = room_radio(&aps, "02:00:5E:10:20:30");
+        assert_eq!(radio.iter().map(|a| a.signal).max(), Some(84));
+        assert!(room_radio(&aps, "").is_empty());
+        assert!(room_radio(&aps, "02:00:5E:10:77:77").is_empty());
+    }
+
+    #[test]
+    fn reads_an_iio_light_sensor() {
+        let base = std::env::temp_dir().join(format!("roomlux-iio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let gyro = base.join("iio:device0");
+        let als = base.join("iio:device1");
+        fs::create_dir_all(&gyro).unwrap();
+        fs::create_dir_all(&als).unwrap();
+        fs::write(gyro.join("name"), "gyro\n").unwrap();
+        fs::write(gyro.join("in_anglvel_x_raw"), "5\n").unwrap();
+        fs::write(als.join("name"), "als\n").unwrap();
+        fs::write(als.join("in_illuminance_raw"), "250\n").unwrap();
+        fs::write(als.join("in_illuminance_scale"), "0.5\n").unwrap();
+        fs::write(als.join("in_illuminance_offset"), "10\n").unwrap();
+        let r = read_als(&base, "").unwrap();
+        assert_eq!(r.from, "als");
+        assert_eq!(r.lux, 130.0);
+        // a processed channel wins and is already in lux
+        fs::write(als.join("in_illuminance_input"), "321.5\n").unwrap();
+        assert_eq!(read_als(&base, "als").unwrap().lux, 321.5);
+        assert!(read_als(&base, "gyro").is_err());
+        let found = list_als(&base);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["name"], "als");
+        assert_eq!(found[0]["id"], "iio:device1");
+        assert!(read_als(&base.join("missing"), "").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checks_settings() {
+        let c = Config::default();
+        assert_eq!(parse_setting("source", "homeassistant", &c).unwrap(), "homeassistant");
+        assert!(parse_setting("source", "x", &c).is_err());
+        assert!(parse_setting("ha_url", "https://ha.example", &c).is_err());
+        assert!(parse_setting("ha_url", "http://ha.local:8123; rm -rf /", &c).is_err());
+        assert_eq!(parse_setting("ha_url", "http://ha.local:8123/", &c).unwrap(), "http://ha.local:8123");
+        assert!(parse_setting("lux_entity", "sensor.Bad Name", &c).is_err());
+        assert_eq!(parse_setting("room_ap", "02:00:5e:10:20:30", &c).unwrap(), "02:00:5E:10:20:30");
+        assert_eq!(parse_setting("room_ap", "none", &c).unwrap(), "");
+        assert!(parse_setting("room_ap", "02:00:5E:10:20", &c).is_err());
+        assert_eq!(parse_setting("room_signal", "140", &c).unwrap(), 100);
+        assert!(parse_setting("dark_lux", "2000", &c).is_err()); // above bright (1000)
+        assert!(parse_setting("bright_lux", "5", &c).is_err()); // below dark (10)
+        assert!(parse_setting("strength", "NaN", &c).is_err());
+        assert!(parse_setting("nope", "1", &c).is_err());
     }
 }

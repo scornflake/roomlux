@@ -1,8 +1,8 @@
 [package]
 name = "roomlux"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Dim a laptop screen to suit a room's light level (from Home Assistant), only when the laptop is in that room."
+description = "Dim a laptop screen to suit the light around it, from its own light sensor or a Home Assistant lux sensor, optionally only in one room."
 license = "MIT"
 repository = "https://github.com/scornflake/roomlux"
 readme = "README.md"

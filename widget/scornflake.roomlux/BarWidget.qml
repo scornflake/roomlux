@@ -1,13 +1,16 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Bar widget for roomlux (~/development/roomlux). The service writes its state to
-// $XDG_RUNTIME_DIR/roomlux.json; this widget shows it and changes settings through
-// the roomlux command, which the service picks up within a second.
+// Bar widget for roomlux (https://github.com/scornflake/roomlux). The service writes its
+// state to $XDG_RUNTIME_DIR/roomlux.json; this widget shows it and changes settings by
+// running the roomlux command with an argument list (never through a shell), which
+// wakes the service at once. The card with the details and settings is Panel.qml.
+// It also watches for idle, for roomlux's idle dim.
 BarWidget {
   id: root
   moduleName: "scornflake.roomlux"
@@ -16,61 +19,115 @@ BarWidget {
 
   readonly property string binary: Quickshell.env("HOME") + "/.local/bin/roomlux"
   property var info: null
-  property bool popupOpen: false
-  function close() { popupOpen = false }
-
-  // What the user just chose, shown until the service reports it back. Without this
-  // a slider snaps back to the old value on release and jumps again a moment later.
-  property real pendingStrength: NaN
-  property real pendingFade: NaN
-  property int pendingEnabled: -1          // -1 none, 0 off, 1 on
-  property string pendingLocation: ""
-  readonly property bool hasPending: !isNaN(pendingStrength) || !isNaN(pendingFade)
-    || pendingEnabled >= 0 || pendingLocation !== ""
-  function clearPending() {
-    pendingStrength = NaN; pendingFade = NaN; pendingEnabled = -1; pendingLocation = ""
-  }
-
   readonly property bool running: info !== null
-  readonly property bool lightOn: running && (pendingEnabled >= 0 ? pendingEnabled === 1 : info.enabled)
-  readonly property real strengthValue: !isNaN(pendingStrength) ? pendingStrength : (running ? info.strength : 1)
-  readonly property real fadeValue: !isNaN(pendingFade) ? pendingFade : (running ? info.fade_seconds : 5)
-  readonly property string locationValue: pendingLocation !== "" ? pendingLocation : (running ? info.location : "auto")
-  readonly property bool inRoom: running && info.in_office
-  readonly property int dimming: running ? info.dimming : 0
-  readonly property bool applying: lightOn && inRoom && dimming > 0
-  readonly property string luxText: running && info.lux !== null
-    ? strings.t("lux.value").arg(Commons.I18n.formatNumber(Math.round(info.lux), 0)) : ""
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
+  // ---- what the user just chose, shown until the service reports it back ----
+  // Without this a control snaps back to the old value for a moment after each change.
+  property var pending: ({})
+  function val(key, fallback) {
+    if (pending[key] !== undefined) return pending[key]
+    if (info && info[key] !== undefined && info[key] !== null) return info[key]
+    return fallback
+  }
+  function setPending(key, value) {
+    var p = Object.assign({}, pending)
+    p[key] = value
+    pending = p
+    pendingTimer.restart()
+  }
+  Timer {
+    id: pendingTimer
+    interval: 3000
+    onTriggered: root.pending = ({})
+  }
+
+  readonly property bool lightOn: running && val("enabled", false) === true
+  readonly property bool here: running && info.here
+  readonly property int dimming: running ? info.dimming : 0
+  readonly property bool applying: lightOn && here && dimming > 0
+
   // ---- status from the service ----
-  function num(v, fallback) { var n = Number(v); return isFinite(n) ? n : fallback }
+  readonly property var bssidPattern: /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/
+  readonly property var entityPattern: /^[a-z0-9_]+\.[a-z0-9_]+$/
+  function str(v, max) { return typeof v === "string" ? v.slice(0, max) : "" }
+  function num(v, fallback) {
+    if (v === null || v === undefined || v === "") return fallback
+    var n = Number(v)
+    return isFinite(n) ? n : fallback
+  }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
+
   function parse(text) {
     var d
     try { d = JSON.parse(String(text || "")) } catch (e) { return }   // mid-write: keep the last state
     if (!d || typeof d !== "object") return
-    var loc = ["auto", "office", "away"].indexOf(d.location) >= 0 ? d.location : "auto"
-    root.info = {
+    var aps = Array.isArray(d.aps) ? d.aps.slice(0, 16).filter(function(a) {
+      return a && typeof a.bssid === "string" && root.bssidPattern.test(a.bssid)
+    }).map(function(a) {
+      return { bssid: a.bssid, name: root.str(a.name, 64), band: root.str(a.band, 8), short: root.str(a.short, 5),
+               signal: root.clamp(root.num(a.signal, 0), 0, 100), connected: a.connected === true }
+    }) : []
+    var roomAp = root.bssidPattern.test(String(d.room_ap)) ? d.room_ap : ""
+    var entity = root.entityPattern.test(String(d.lux_entity)) ? d.lux_entity : ""
+    var next = {
       enabled: d.enabled === true,
-      in_office: d.in_office === true,
-      location: loc,
-      ha_ok: d.ha_ok === true,
-      lux: d.lux === null || d.lux === undefined ? null : num(d.lux, null),
-      ceiling: d.ceiling === null || d.ceiling === undefined ? null : Math.round(num(d.ceiling, 0)),
-      your_level: Math.round(num(d.your_level, 0)),
-      brightness: Math.round(num(d.brightness, 0)),
-      dimming: Math.max(0, Math.round(num(d.dimming, 0))),
-      strength: Math.max(0, Math.min(2, num(d.strength, 1))),
-      fade_seconds: Math.max(0, Math.min(30, num(d.fade_seconds, 5))),
+      source: d.source === "homeassistant" ? "homeassistant" : "sensor",
+      ha_url: root.str(d.ha_url, 200),
+      lux_entity: entity,
+      token_set: d.token_set === true,
+      lux_ok: d.lux_ok === true,
+      lux: root.num(d.lux, null),
+      lux_error: root.str(d.lux_error, 200),
+      lux_from: root.str(d.lux_from, 80),
+      room_only: d.room_only === true,
+      room_ap: roomAp,
+      room_group: root.bssidPattern.test(String(d.room_group)) ? d.room_group : roomAp,
+      room_ap_name: root.str(d.room_ap_name, 64),
+      room_signal: root.clamp(Math.round(root.num(d.room_signal, 60)), 1, 100),
+      signal: root.num(d.signal, null),
+      in_room: d.in_room === true,
+      here: d.here === true,
+      wifi_error: root.str(d.wifi_error, 200),
+      aps: aps,
+      dark_lux: Math.max(0, root.num(d.dark_lux, 10)),
+      bright_lux: Math.max(0.1, root.num(d.bright_lux, 1000)),
+      strength: root.clamp(root.num(d.strength, 1), 0, 2),
+      min_brightness: root.clamp(Math.round(root.num(d.min_brightness, 10)), 1, 100),
+      fade_seconds: root.clamp(root.num(d.fade_seconds, 5), 0, 30),
+      sensor_name: root.str(d.sensor_name, 64),
+      idle_dim: d.idle_dim !== false,
+      idle_after: root.clamp(Math.round(root.num(d.idle_after, 120)), 15, 3600),
+      idle_level: root.clamp(Math.round(root.num(d.idle_level, 10)), 1, 100),
+      idle_fade_seconds: root.clamp(root.num(d.idle_fade_seconds, 2), 0, 10),
+      wake_fade_seconds: root.clamp(root.num(d.wake_fade_seconds, 0.4), 0, 5),
+      poll_seconds: root.clamp(root.num(d.poll_seconds, 5), 1, 300),
+      idle_poll_seconds: root.clamp(root.num(d.idle_poll_seconds, 60), 5, 3600),
+      wifi_check_seconds: root.clamp(root.num(d.wifi_check_seconds, 60), 10, 3600),
+      lux_smoothing_seconds: root.clamp(root.num(d.lux_smoothing_seconds, 30), 1, 600),
+      confirm_checks: root.clamp(Math.round(root.num(d.confirm_checks, 2)), 1, 10),
+      min_step_percent: root.clamp(root.num(d.min_step_percent, 3), 0, 20),
+      limit_for_light: root.num(d.limit_for_light, null),
+      ceiling: root.num(d.ceiling, null),
+      your_level: Math.round(root.num(d.your_level, 0)),
+      brightness: Math.round(root.num(d.brightness, 0)),
+      dimming: Math.max(0, Math.round(root.num(d.dimming, 0))),
       override: d.override === true,
       idle: d.idle === true
     }
-    var i = root.info
-    if (!isNaN(root.pendingStrength) && Math.abs(i.strength - root.pendingStrength) < 0.006) root.pendingStrength = NaN
-    if (!isNaN(root.pendingFade) && Math.abs(i.fade_seconds - root.pendingFade) < 0.06) root.pendingFade = NaN
-    if (root.pendingEnabled >= 0 && i.enabled === (root.pendingEnabled === 1)) root.pendingEnabled = -1
-    if (root.pendingLocation !== "" && i.location === root.pendingLocation) root.pendingLocation = ""
+    root.info = next
+    // Drop the choices the service now reports
+    var p = Object.assign({}, root.pending), changed = false
+    for (var key in p) {
+      var a = p[key], b = next[key]
+      if (key === "room_ap" ? (a === next.room_ap || a === next.room_group)
+          : (typeof a === "number" ? Math.abs(a - b) < 0.006 : a === b)) {
+        delete p[key]
+        changed = true
+      }
+    }
+    if (changed) root.pending = p
   }
 
   FileView {
@@ -91,37 +148,179 @@ BarWidget {
     onTriggered: statusFile.reload()
   }
 
-  // If the service never confirms (it's down), stop showing the unconfirmed choice.
-  Timer {
-    id: pendingTimer
-    interval: 3000
-    onTriggered: root.clearPending()
+  // ---- commands ----
+  function run(args) {
+    Quickshell.execDetached([root.binary].concat(args))
+  }
+  function set(key, value) {
+    root.setPending(key, value)
+    root.run(["set", key, String(value)])
   }
 
-  function setting(key, value) {
-    // Keys are fixed here and values are numbers or one of a fixed list, so nothing untrusted reaches the shell.
-    pendingTimer.restart()
-    root.bar.run(root.binary + " set " + key + " " + value)
+  // While the card is open the service scans Wi-Fi and reads the light every few seconds.
+  readonly property bool panelOpen: panelLoader.item ? panelLoader.item.opened === true : false
+  Timer {
+    interval: 20000
+    repeat: true
+    triggeredOnStart: true
+    running: root.panelOpen
+    onTriggered: root.run(["live"])
   }
-  function setStrength(v) {
-    v = Math.round(Math.max(0, Math.min(2, Number(v))) * 100) / 100
-    root.pendingStrength = v
-    root.setting("strength", v.toFixed(2))
+
+  // Commands whose result the card shows: one at a time.
+  property string busy: ""            // which part of the card is waiting
+  property string feedbackFor: ""
+  property string feedback: ""
+  property bool feedbackIsError: false
+  function runChecked(tag, args) {
+    if (checked.running) return
+    root.busy = tag
+    root.feedbackFor = tag
+    root.feedback = ""
+    checked.command = [root.binary].concat(args)
+    checked.running = true
   }
-  function setFade(v) {
-    v = Math.round(Math.max(0, Math.min(10, Number(v))) * 10) / 10
-    root.pendingFade = v
-    root.setting("fade_seconds", v.toFixed(1))
+  Process {
+    id: checked
+    stdout: StdioCollector { id: checkedOut; waitForEnd: true }
+    stderr: StdioCollector { id: checkedErr; waitForEnd: true }
+    onExited: function(code) {
+      // Let the collectors finish before reading them
+      Qt.callLater(function() {
+        var err = String(checkedErr.text || "").trim().replace(/^roomlux: /, "")
+        root.feedbackIsError = code !== 0
+        root.feedback = code !== 0 ? (err || "failed").slice(0, 200) : ""
+        root.busy = ""
+      })
+    }
   }
-  function setEnabled(on) {
-    if (!root.running) return
-    root.pendingEnabled = on ? 1 : 0
-    root.setting("enabled", on ? "true" : "false")
+
+  // The token goes to `roomlux token` on stdin, so it never appears in a command line.
+  function saveToken(token) {
+    token = String(token || "").trim()
+    if (token === "" || tokenProc.running) return
+    root.busy = "token"
+    root.feedbackFor = "token"
+    root.feedback = ""
+    tokenProc.secret = token
+    tokenProc.running = true
   }
-  function setLocation(v) {
-    if (["auto", "office", "away"].indexOf(v) < 0) return
-    root.pendingLocation = v
-    root.setting("location", v)
+  Process {
+    id: tokenProc
+    property string secret: ""
+    command: [root.binary, "token"]
+    stdinEnabled: true
+    stderr: StdioCollector { id: tokenErr; waitForEnd: true }
+    onStarted: {
+      write(secret + "\n")
+      secret = ""
+    }
+    onExited: function(code) {
+      secret = ""
+      Qt.callLater(function() {
+        root.feedbackIsError = code !== 0
+        root.feedback = code !== 0 ? String(tokenErr.text || "").trim().replace(/^roomlux: /, "").slice(0, 200) : ""
+        root.busy = ""
+        if (code === 0) root.findSensors()
+      })
+    }
+  }
+
+  // Light sensors in Home Assistant, for the picker
+  property var haSensors: []
+  property string haSensorsError: ""
+  property bool findingSensors: sensorsProc.running
+  function findSensors() {
+    if (sensorsProc.running) return
+    sensorsProc.running = true
+  }
+  Process {
+    id: sensorsProc
+    command: [root.binary, "sensors"]
+    stdout: StdioCollector { id: sensorsOut; waitForEnd: true }
+    stderr: StdioCollector { id: sensorsErr; waitForEnd: true }
+    onExited: function(code) {
+      Qt.callLater(function() {
+        if (code !== 0) {
+          root.haSensorsError = String(sensorsErr.text || "").trim().replace(/^roomlux: /, "").slice(0, 200)
+          return
+        }
+        var list = []
+        try { list = JSON.parse(String(sensorsOut.text || "[]")) } catch (e) { list = [] }
+        root.haSensors = (Array.isArray(list) ? list : []).slice(0, 100).filter(function(s) {
+          return s && typeof s.entity_id === "string" && root.entityPattern.test(s.entity_id)
+        }).map(function(s) {
+          return { entity_id: s.entity_id, name: root.str(s.name, 60) || s.entity_id, lux: root.num(s.lux, null) }
+        })
+        root.haSensorsError = ""
+      })
+    }
+  }
+
+  // The laptop's own light sensors, for the picker when there's more than one
+  property var alsSensors: []
+  function findAls() {
+    if (!alsProc.running) alsProc.running = true
+  }
+  Process {
+    id: alsProc
+    command: [root.binary, "als"]
+    stdout: StdioCollector { id: alsOut; waitForEnd: true }
+    onExited: function(code) {
+      Qt.callLater(function() {
+        var list = []
+        try { list = JSON.parse(String(alsOut.text || "[]")) } catch (e) { list = [] }
+        root.alsSensors = (code === 0 && Array.isArray(list) ? list : []).slice(0, 20).filter(function(s) {
+          return s && typeof s.name === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(s.name)
+        }).map(function(s) { return { name: s.name, lux: root.num(s.lux, null) } })
+      })
+    }
+  }
+
+  // ---- idle dim ----
+  // Omarchy's shell watches for idle the same way. After idle_after seconds without input
+  // (unless something holds the screen on, like a playing video) roomlux dims; the first
+  // input brings it back.
+  readonly property bool idleWatch: running && info.idle_dim
+  readonly property int idleAfter: running ? info.idle_after : 120
+  // A retimed monitor can keep its old notification; switching it off and on rebinds it.
+  onIdleAfterChanged: if (!idleMonitor.isIdle) idleRearm.restart()
+  Timer { id: idleRearm; interval: 150 }
+  IdleMonitor {
+    id: idleMonitor
+    enabled: root.idleWatch && !idleRearm.running
+    timeout: root.idleAfter
+    respectInhibitors: true
+    onIsIdleChanged: root.run([isIdle ? "idle" : "active"])
+  }
+
+  // ---- the card ----
+  function injectPanel() {
+    var target = panelLoader.item
+    if (!target) return
+    target.bar = root.bar
+    target.anchorItem = button
+    target.hostWidget = root
+  }
+
+  // The bar routes open/close and popout switching through the widget in its slot.
+  readonly property bool opened: panelOpen
+  function open() { if (panelLoader.item) panelLoader.item.open() }
+  function close() { if (panelLoader.item) panelLoader.item.close() }
+  readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+  function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
+
+  onBarChanged: injectPanel()
+
+  Loader {
+    id: panelLoader
+    active: true
+    source: Qt.resolvedUrl("Panel.qml")
+    visible: false
+    onLoaded: {
+      root.injectPanel()
+      Qt.callLater(root.injectPanel)
+    }
   }
 
   // ---- bar ----
@@ -129,171 +328,21 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.applying ? "󰃡 " + strings.t("pct").arg("−" + root.dimming) : "󰃡"
-    dimmed: !root.lightOn || !root.inRoom
-    tooltipText: !root.running ? strings.t("tooltip.notRunning")
+    // A light bulb with a filament: lit while the light is being followed here
+    text: (root.lightOn && root.here ? "󱠂" : "󱠃") + (root.applying ? " " + strings.t("pct").arg("−" + root.dimming) : "")
+    dimmed: !root.lightOn || !root.here
+    tooltipText: root.panelOpen ? ""
+      : !root.running ? strings.t("tooltip.notRunning")
       : !root.lightOn ? strings.t("tooltip.off")
-      : !root.inRoom ? strings.t("tooltip.away")
+      : !root.here ? strings.t("tooltip.away")
+      : !root.info.lux_ok ? strings.t("tooltip.noLight")
       : root.applying ? strings.t("tooltip.active").arg(Commons.I18n.formatNumber(Math.round(root.info.lux || 0), 0)).arg(root.dimming)
-      : strings.t("tooltip.inRoom").arg(Commons.I18n.formatNumber(Math.round(root.info.lux || 0), 0))
+      : strings.t("tooltip.here").arg(Commons.I18n.formatNumber(Math.round(root.info.lux || 0), 0))
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
-        root.setEnabled(!root.lightOn)
-      } else {
-        root.popupOpen = !root.popupOpen
-      }
-    }
-  }
-
-  // ---- popup ----
-  component Line: Text {
-    textFormat: Text.PlainText
-    color: Commons.Color.popups.text
-    font.family: Style.font.family
-    font.pixelSize: Style.font.body
-  }
-
-  component InfoRow: Item {
-    property string label: ""
-    property string value: ""
-    width: parent ? parent.width : 0
-    implicitHeight: valueText.implicitHeight
-    Line { text: parent.label; opacity: 0.7; anchors.left: parent.left }
-    Line { id: valueText; text: parent.value; anchors.right: parent.right }
-  }
-
-  PopupCard {
-    id: popup
-    anchorItem: root
-    bar: root.bar
-    owner: root
-    open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(300))
-    contentHeight: popup.fittedContentHeight(column.implicitHeight)
-
-    Column {
-      id: column
-      width: parent.width
-      spacing: Style.space(10)
-
-      Line {
-        text: strings.t("title")
-        font.pixelSize: Style.font.subtitle
-        font.bold: true
-      }
-
-      Line {
-        visible: !root.running
-        width: parent.width
-        wrapMode: Text.WordWrap
-        text: strings.t("notRunning")
-      }
-
-      Toggle {
-        visible: root.running
-        width: parent.width
-        label: strings.t("toggle.label")
-        description: !root.lightOn ? strings.t("toggle.desc.off")
-          : !root.inRoom ? strings.t("toggle.desc.away")
-          : root.applying ? strings.t("toggle.desc.active").arg(root.dimming)
-          : strings.t("toggle.desc.idle")
-        checked: root.lightOn
-        foreground: Commons.Color.popups.text
-        onClicked: root.setEnabled(!root.lightOn)
-      }
-
-      Column {
-        visible: root.running
-        width: parent.width
-        spacing: Style.space(4)
-
-        InfoRow {
-          label: strings.t("row.location")
-          value: !root.running ? "" : root.info.location === "auto"
-            ? strings.t(root.inRoom ? "loc.in" : "loc.out")
-            : strings.t("loc.forced").arg(strings.t(root.inRoom ? "loc.in" : "loc.out"))
-        }
-        InfoRow {
-          label: strings.t("row.lux")
-          value: !root.running ? "" : root.info.lux !== null ? root.luxText : strings.t("lux.unavailable")
-        }
-        InfoRow {
-          label: strings.t("row.ceiling")
-          value: root.running && root.info.ceiling !== null ? strings.t("pct").arg(root.info.ceiling) : strings.t("none")
-        }
-        InfoRow {
-          label: strings.t("row.level")
-          value: root.running ? strings.t("pct").arg(root.info.your_level) : ""
-        }
-        InfoRow {
-          label: strings.t("row.dimming")
-          value: !root.running ? "" : root.info.override ? strings.t("override").arg(0)
-            : root.dimming > 0 ? strings.t("pct").arg("−" + root.dimming) : strings.t("none")
-        }
-        InfoRow {
-          label: strings.t("row.now")
-          value: root.running ? strings.t("pct").arg(root.info.brightness) : ""
-        }
-      }
-
-      // Strength: 0 = no dimming, 100% = the curve, 200% = twice as much
-      Column {
-        visible: root.running
-        width: parent.width
-        spacing: Style.space(2)
-        InfoRow {
-          label: strings.t("strength")
-          value: strings.t("pct").arg(Math.round(strengthSlider.liveValue * 100))
-        }
-        PanelSlider {
-          id: strengthSlider
-          bar: root.bar
-          width: parent.width
-          minimum: 0
-          maximum: 2
-          step: 0.05
-          value: root.strengthValue
-          onReleased: function(v) { root.setStrength(v) }
-        }
-      }
-
-      Column {
-        visible: root.running
-        width: parent.width
-        spacing: Style.space(2)
-        InfoRow {
-          label: strings.t("fade")
-          value: strings.t("fade.value").arg(Commons.I18n.formatNumber(fadeSlider.liveValue, 1))
-        }
-        PanelSlider {
-          id: fadeSlider
-          bar: root.bar
-          width: parent.width
-          minimum: 0
-          maximum: 10
-          step: 0.5
-          value: root.fadeValue
-          onReleased: function(v) { root.setFade(v) }
-        }
-      }
-
-      Column {
-        visible: root.running
-        width: parent.width
-        spacing: Style.space(4)
-        Line { text: strings.t("where"); opacity: 0.7 }
-        ButtonGroup {
-          width: parent.width
-          options: [
-            { value: "auto", label: strings.t("where.auto") },
-            { value: "office", label: strings.t("where.office") },
-            { value: "away", label: strings.t("where.away") }
-          ]
-          value: root.locationValue
-          foreground: Commons.Color.popups.text
-          focusable: false
-          onChanged: function(v) { root.setLocation(v) }
-        }
+        if (root.running) root.set("enabled", !root.lightOn)
+      } else if (panelLoader.item) {
+        panelLoader.item.toggle()
       }
     }
   }

@@ -1,5 +1,5 @@
 [Unit]
-Description=roomlux: dim the screen to suit the room's light (Home Assistant) when in that room
+Description=roomlux: dim the screen to suit the light around it
 PartOf=graphical-session.target
 After=graphical-session.target
 

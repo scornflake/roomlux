@@ -35,8 +35,14 @@ fi
 systemctl --user enable roomlux.service >/dev/null
 systemctl --user restart roomlux.service
 
-echo "Installed. Next:"
-[[ -s ~/.config/roomlux/ha-token ]] || echo "  - save a Home Assistant long-lived token in ~/.config/roomlux/ha-token"
-grep -qs '"lux_entity": *"[a-z]' ~/.config/roomlux/config.json || echo "  - roomlux set lux_entity sensor.your_lux_sensor"
-[[ -s ~/.config/roomlux/fingerprints.json ]] || echo "  - in the room with the sensor: roomlux learn office"
-echo "  - check with: roomlux status"
+# On Omarchy the widget does the idle dim; a hypridle listener as well would fight it
+if [[ -d ~/.config/omarchy ]] && grep -qs "roomlux idle" ~/.config/hypr/hypridle.conf; then
+  echo "Note: ~/.config/hypr/hypridle.conf also runs 'roomlux idle'. The bar widget now does the"
+  echo "idle dim (Settings, Idle), so remove that listener, or hypridle will dim on its own timer too."
+fi
+
+if [[ -d ~/.config/omarchy ]]; then
+  echo "Installed. Click the light bulb in the bar, then the gear, to choose the light sensor and calibrate."
+else
+  echo "Installed. Check with: roomlux status (the README lists the setup commands)"
+fi

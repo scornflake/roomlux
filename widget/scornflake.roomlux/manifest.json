@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "scornflake.roomlux",
   "name": "Room Light",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "scornflake",
-  "description": "Shows and controls roomlux, which dims the screen to suit the room's light level",
+  "description": "Shows and controls roomlux, which dims the screen to suit the light around it",
   "kinds": [
     "bar-widget"
   ],
@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "Room Light",
-    "description": "Room light level and how much the screen is being dimmed",
+    "description": "The light around you, how much the screen is dimmed, and roomlux's settings",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right"

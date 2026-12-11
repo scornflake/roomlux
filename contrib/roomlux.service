@@ -1,0 +1,12 @@
+[Unit]
+Description=roomlux: dim the screen to suit the room's light (Home Assistant) when in that room
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/roomlux run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

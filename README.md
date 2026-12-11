@@ -26,7 +26,7 @@ choose how bright the screen should be in the light and in the dark, and roomlux
 fades between the two as the light changes. It also dims the screen when you step
 away.
 
-It's a small Rust service (about 1 MB, a few MB of memory) with a bar widget for
+It's a small Rust service (about 2 MB, a few MB of memory) with a bar widget for
 [Omarchy](https://omarchy.org). Everything is set from the widget; there's no config
 file to edit.
 
@@ -61,7 +61,7 @@ If your laptop has its own sensor, skip the Home Assistant parts and feel smug.
 
 - A Linux laptop with a backlight that `brightnessctl` can set
 - A light sensor: the laptop's own (Linux IIO), or a Home Assistant lux sensor
-  reachable over plain `http`
+  (over `https`; plain `http` only if you allow it)
 - NetworkManager (`nmcli`) for the room check, systemd user services, and Rust
   (`rustup`) to build it
 - Omarchy 4.6 or later, for the widget and the idle dim
@@ -90,9 +90,9 @@ set once is behind the gear.
 
 ![The card](images/card.png)
 
-[setup.md](setup.md) walks through it: getting started with the laptop's own sensor,
+[MANUAL.md](MANUAL.md) walks through it: getting started with the laptop's own sensor,
 what every setting does, and, optionally, [Home Assistant as the light
-sensor](setup.md#optional-home-assistant-as-the-light-sensor) with its room check.
+sensor](MANUAL.md#optional-home-assistant-as-the-light-sensor) with its room check.
 
 ## Commands
 
@@ -123,7 +123,8 @@ Saved in `~/.config/roomlux/config.json`; the Home Assistant token is in
 | `enabled` | `true` | dim to the light |
 | `source` | `sensor` | `sensor` (the laptop's own) or `homeassistant` |
 | `sensor_name` | first found | which of the laptop's sensors, if it has several |
-| `ha_url` | `http://homeassistant.local:8123` | Home Assistant address (`http` only) |
+| `ha_url` | `https://homeassistant.local:8123` | Home Assistant address |
+| `allow_http` | `false` | send the token to a plain `http` address, unencrypted |
 | `lux_entity` | none | the Home Assistant light sensor |
 | `room_only` | `false` | apply only near `room_ap` |
 | `room_ap` | none | the room's access point (BSSID) |

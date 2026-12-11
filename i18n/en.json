@@ -34,6 +34,8 @@
   "sensor.which": "Which sensor",
   "sensor.auto": "The first one found",
   "sensor.address": "Address",
+  "sensor.allowHttp": "Allow plain http",
+  "sensor.allowHttp.desc": "Sends the access token across your network unencrypted. Use an https address if Home Assistant has one.",
   "sensor.token": "Access token",
   "sensor.tokenSaved": "Saved. Paste a new one to replace it",
   "sensor.tokenMissing": "Paste a long-lived access token",

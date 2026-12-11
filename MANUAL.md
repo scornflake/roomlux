@@ -1,4 +1,4 @@
-# Setting up roomlux
+# The roomlux manual
 
 After [installing it](README.md#install) there's a light bulb on the Omarchy bar, with the screen's
 brightness next to it.
@@ -120,8 +120,8 @@ switch it notices.
 ## Optional: Home Assistant as the light sensor
 
 For a laptop with no light sensor, in a house that has one. You'll need Home
-Assistant on your network (plain `http`) and a sensor in it that measures light in
-lux.
+Assistant on your network, ideally at an `https` address, and a sensor in it that
+measures light in lux.
 
 ### Connecting
 
@@ -132,8 +132,13 @@ access tokens**, **Create token**. Copy it.
 
 ![The Sensor tab, set to Home Assistant, before a token is saved](images/ha-no-token.png)
 
-- **Address**: your Home Assistant, like `http://homeassistant.local:8123`. It's
-  saved when you press Enter or move on.
+- **Address**: your Home Assistant, like `https://homeassistant.local:8123`. It's
+  saved when you press Enter or move on. Its certificate has to be one your system
+  trusts: a public one such as Let's Encrypt, or your own added to the system's
+  trust store.
+- **Allow plain http** appears if the address starts with `http://`. Over plain http
+  the token crosses your network unencrypted, so roomlux won't send it until you turn
+  this on.
 - **Access token**: paste it and press **Save**. It's kept in
   `~/.config/roomlux/ha-token`, readable only by you, and never shown again.
 

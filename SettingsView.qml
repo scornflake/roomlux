@@ -150,7 +150,7 @@ Column {
         TextField {
           id: addressField
           width: parent.width
-          placeholderText: "http://homeassistant.local:8123"
+          placeholderText: "https://homeassistant.local:8123"
           foreground: root.fg
           inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoAutoUppercase
           readonly property string saved: root.running ? root.info.ha_url : ""
@@ -163,6 +163,17 @@ Column {
           }
         }
         CardError { width: parent.width; text: root.feedback("address") }
+      }
+
+      // Only offered for a plain http address: https needs no say-so
+      Toggle {
+        width: parent.width
+        visible: root.running && (String(root.info.ha_url).indexOf("http://") === 0 || root.val("allow_http", false) === true)
+        label: strings.t("sensor.allowHttp")
+        description: strings.t("sensor.allowHttp.desc")
+        checked: root.val("allow_http", false) === true
+        foreground: root.fg
+        onClicked: root.set("allow_http", !(root.val("allow_http", false) === true))
       }
 
       Column {

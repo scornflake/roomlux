@@ -1,6 +1,6 @@
 [package]
 name = "roomlux"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Dim a laptop screen to suit the light around it, from its own light sensor or a Home Assistant lux sensor, optionally only in one room."
 license = "MIT"
@@ -10,7 +10,7 @@ readme = "../README.md"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "2", default-features = false, features = ["json"] }
+ureq = { version = "2", default-features = false, features = ["json", "tls", "native-certs"] }
 signal-hook = "0.3"
 
 [profile.release]

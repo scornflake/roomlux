@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "scornflake.roomlux",
   "name": "Room Light",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "author": "scornflake",
   "description": "Dims the screen to suit the light around you, from the laptop's light sensor or a Home Assistant lux sensor. Its service is built by install.sh.",
   "license": "MIT",

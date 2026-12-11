@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -37,7 +37,7 @@ const USAGE: &str = "roomlux: dim the screen to suit the light around it
   roomlux idle | active             sent by the bar widget when you step away and come back
   roomlux run                       the service
 
-Settings: enabled, source (sensor|homeassistant), sensor_name, ha_url, lux_entity,
+Settings: enabled, source (sensor|homeassistant), sensor_name, ha_url, allow_http, lux_entity,
 room_only, room_ap, room_signal, dark_lux, bright_lux, min_brightness, max_brightness,
 fade_seconds, show_level, idle_dim, idle_after, idle_level, idle_fade_seconds, wake_fade_seconds, poll_seconds,
 idle_poll_seconds, wifi_check_seconds, lux_smoothing_seconds, confirm_checks,
@@ -58,8 +58,19 @@ const FAST: u8 = 1;
 const LIVE: u8 = 2;
 
 // ---------- Paths ----------
+/// A directory from the environment. Without it roomlux stops rather than fall back to a
+/// shared place like /tmp, where someone else could plant files for it to use.
+fn env_dir(var: &str) -> PathBuf {
+    match std::env::var_os(var) {
+        Some(v) if Path::new(&v).is_absolute() => PathBuf::from(v),
+        _ => {
+            eprintln!("roomlux: {var} isn't set; run roomlux from your desktop session");
+            std::process::exit(1)
+        }
+    }
+}
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+    env_dir("HOME")
 }
 fn conf_dir() -> PathBuf {
     home().join(".config/roomlux")
@@ -70,8 +81,21 @@ fn conf_path() -> PathBuf {
 fn token_path() -> PathBuf {
     conf_dir().join("ha-token")
 }
+/// Where the status, PID and idle mark live. The commands send signals to the PID they
+/// find here, so the directory must be yours alone.
 fn run_dir() -> PathBuf {
-    PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = env_dir("XDG_RUNTIME_DIR");
+        match fs::metadata(&dir) {
+            Ok(m) if m.is_dir() && m.uid() == unsafe { libc_getuid() } && m.mode() & 0o022 == 0 => dir,
+            _ => {
+                eprintln!("roomlux: {} isn't a private directory of yours, so roomlux won't use it", dir.display());
+                std::process::exit(1)
+            }
+        }
+    })
+    .clone()
 }
 fn status_path() -> PathBuf {
     run_dir().join("roomlux.json")
@@ -127,6 +151,9 @@ struct Config {
     /// Which IIO device to use when there are several; empty picks the first
     sensor_name: String,
     ha_url: String,
+    /// Send the token to a plain http address. Off unless you choose it: over http the
+    /// token crosses the network unencrypted.
+    allow_http: bool,
     lux_entity: String,
     /// Apply only while the laptop is in the room with `room_ap`
     room_only: bool,
@@ -171,7 +198,8 @@ impl Default for Config {
             enabled: true,
             source: "sensor".into(),
             sensor_name: String::new(),
-            ha_url: "http://homeassistant.local:8123".into(),
+            ha_url: "https://homeassistant.local:8123".into(),
+            allow_http: false,
             lux_entity: String::new(),
             room_only: false,
             room_ap: String::new(),
@@ -538,18 +566,24 @@ fn ha_get(agent: &ureq::Agent, conf: &Config, token: &str, path: &str) -> Result
     if token.is_empty() {
         return Err("no Home Assistant token saved".into());
     }
+    if conf.ha_url.starts_with("http://") && !conf.allow_http {
+        return Err("the address is plain http, which would send the token unencrypted: use an https address, or allow plain http".into());
+    }
     let url = format!("{}{path}", conf.ha_url.trim_end_matches('/'));
     agent.get(&url).set("Authorization", &format!("Bearer {token}")).call().map_err(|e| match e {
         ureq::Error::Status(401 | 403, _) => "Home Assistant didn't accept the token".to_string(),
         ureq::Error::Status(404, _) => "not found in Home Assistant".to_string(),
         ureq::Error::Status(code, _) => format!("Home Assistant answered {code}"),
+        ureq::Error::Transport(t) if t.to_string().to_lowercase().contains("certificate") => {
+            "can't reach Home Assistant: its https certificate isn't trusted".to_string()
+        }
         ureq::Error::Transport(t) => {
             use ureq::ErrorKind as K;
             let why = match t.kind() {
                 K::Dns => "couldn't find its address",
                 K::ConnectionFailed => "nothing answered",
                 K::InvalidUrl => "the address isn't a web address",
-                K::UnknownScheme => "use an http:// address",
+                K::UnknownScheme => "use an https:// address",
                 K::Io => "the connection dropped",
                 _ => "network error",
             };
@@ -921,7 +955,11 @@ impl Service {
             log("following the light again");
         }
         let source_changed =
-            old.source != c.source || old.ha_url != c.ha_url || old.lux_entity != c.lux_entity || old.sensor_name != c.sensor_name;
+            old.source != c.source
+                || old.ha_url != c.ha_url
+                || old.allow_http != c.allow_http
+                || old.lux_entity != c.lux_entity
+                || old.sensor_name != c.sensor_name;
         let room_changed = old.room_ap != c.room_ap || old.room_signal != c.room_signal || old.room_only != c.room_only;
         if source_changed {
             self.lux = None;
@@ -1203,6 +1241,8 @@ fn service_pid() -> Option<i32> {
 extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
 }
 
 /// Wake the service so it applies a change now.
@@ -1252,7 +1292,7 @@ fn parse_setting(key: &str, value: &str, conf: &Config) -> Result<Value, String>
         _ => Err("use true or false".to_string()),
     };
     match key {
-        "enabled" | "room_only" | "idle_dim" | "show_level" => boolean(value),
+        "enabled" | "room_only" | "idle_dim" | "show_level" | "allow_http" => boolean(value),
         "source" => match value {
             "sensor" | "homeassistant" => Ok(json!(value)),
             _ => Err("use sensor (the laptop's own) or homeassistant".into()),
@@ -1268,10 +1308,9 @@ fn parse_setting(key: &str, value: &str, conf: &Config) -> Result<Value, String>
         }
         "ha_url" => {
             let v = value.trim().trim_end_matches('/');
-            if v.starts_with("https://") {
-                Err("https isn't supported; use Home Assistant's local http address".into())
-            } else if !v.starts_with("http://") || v.len() <= 7 || v.len() > 200 || v.contains(char::is_whitespace) {
-                Err("use an address like http://homeassistant.local:8123".into())
+            let rest = v.strip_prefix("https://").or_else(|| v.strip_prefix("http://")).unwrap_or("");
+            if rest.is_empty() || v.len() > 200 || v.contains(char::is_whitespace) {
+                Err("use an address like https://homeassistant.local:8123".into())
             } else {
                 Ok(json!(v))
             }
@@ -1584,9 +1623,18 @@ mod tests {
         let c = Config::default();
         assert_eq!(parse_setting("source", "homeassistant", &c).unwrap(), "homeassistant");
         assert!(parse_setting("source", "x", &c).is_err());
-        assert!(parse_setting("ha_url", "https://ha.example", &c).is_err());
+        assert_eq!(parse_setting("ha_url", "https://ha.example/", &c).unwrap(), "https://ha.example");
         assert!(parse_setting("ha_url", "http://ha.local:8123; rm -rf /", &c).is_err());
+        assert!(parse_setting("ha_url", "ftp://ha.local", &c).is_err());
+        assert!(parse_setting("ha_url", "https://", &c).is_err());
         assert_eq!(parse_setting("ha_url", "http://ha.local:8123/", &c).unwrap(), "http://ha.local:8123");
+        assert_eq!(parse_setting("allow_http", "on", &c).unwrap(), true);
+        // The token never goes to a plain http address unless that's allowed
+        let (agent, _) = ha_agent();
+        let mut plain = Config { ha_url: "http://127.0.0.1:9".into(), ..Config::default() };
+        assert!(ha_get(&agent, &plain, "token", "/api/").unwrap_err().contains("plain http"));
+        plain.allow_http = true;
+        assert!(!ha_get(&agent, &plain, "token", "/api/").unwrap_err().contains("plain http"));
         assert!(parse_setting("lux_entity", "sensor.Bad Name", &c).is_err());
         assert_eq!(parse_setting("room_ap", "02:00:5e:10:20:30", &c).unwrap(), "02:00:5E:10:20:30");
         assert_eq!(parse_setting("room_ap", "none", &c).unwrap(), "");

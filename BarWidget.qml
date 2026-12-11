@@ -349,8 +349,13 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    // A light bulb with a filament: lit while the light is being followed here
-    text: (root.lightOn && root.here ? "󱠂" : "󱠃") + (root.following && root.val("show_level", true) ? " " + root.level : "")
+    // A light bulb with a filament: lit while the light is being followed here. On a
+    // vertical bar the level goes under the bulb, as a bare number: "100%" is wider
+    // than the bar.
+    text: (root.lightOn && root.here ? "󱠂" : "󱠃")
+      + (!root.following || !root.val("show_level", true) ? ""
+        : root.vertical ? "\n" + Commons.I18n.formatNumber(root.info.target, 0)
+        : " " + root.level)
     dimmed: !root.lightOn || !root.here
     tooltipText: root.panelOpen ? ""
       : !root.running ? strings.t("tooltip.notRunning")

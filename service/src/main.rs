@@ -592,37 +592,152 @@ fn ha_get(agent: &ureq::Agent, conf: &Config, token: &str, path: &str) -> Result
     })
 }
 
+/// The most one sensor's answer may be. A lux sensor's is a few hundred bytes;
+/// the cap stops a misbehaving server filling the service's memory.
+const HA_STATE_LIMIT: u64 = 64 << 10;
+/// The most the list of every entity may be. Big installs run to a few MB, and
+/// it's read one entity at a time, keeping only the light sensors.
+const HA_STATES_LIMIT: u64 = 32 << 20;
+
+/// Reads a Home Assistant answer, refusing one over `limit` bytes.
+fn ha_json<T: serde::de::DeserializeOwned>(body: impl Read, limit: u64) -> Result<T, String> {
+    let mut body = io::BufReader::new(body.take(limit));
+    serde_json::from_reader(&mut body).map_err(|e| {
+        if e.is_eof() && body.get_ref().limit() == 0 {
+            let size = if limit >= 1 << 20 { format!("{} MB", limit >> 20) } else { format!("{} KB", limit >> 10) };
+            format!("Home Assistant's answer is over {size}, too large to read")
+        } else {
+            format!("unexpected answer from Home Assistant: {e}")
+        }
+    })
+}
+
+/// The parts of a Home Assistant entity roomlux uses. The rest of its answer
+/// is skipped over as it's read, never stored.
+#[derive(Deserialize, Default, Debug)]
+#[serde(default)]
+struct HaState {
+    #[serde(deserialize_with = "text")]
+    entity_id: Option<String>,
+    #[serde(deserialize_with = "text")]
+    state: Option<String>,
+    attributes: HaAttributes,
+}
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(default)]
+struct HaAttributes {
+    #[serde(deserialize_with = "text")]
+    friendly_name: Option<String>,
+    #[serde(deserialize_with = "text")]
+    device_class: Option<String>,
+    #[serde(deserialize_with = "text")]
+    unit_of_measurement: Option<String>,
+}
+
+impl HaState {
+    fn is_lux_sensor(&self) -> bool {
+        let a = &self.attributes;
+        self.entity_id.as_deref().is_some_and(valid_entity)
+            && (a.device_class.as_deref() == Some("illuminance")
+                || matches!(a.unit_of_measurement.as_deref(), Some("lx" | "lux")))
+    }
+}
+
+/// A text field, or None when it holds anything else, which is skipped over
+/// rather than stored.
+fn text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct Text;
+    impl<'de> Visitor<'de> for Text {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any value")
+        }
+        fn visit_str<E: Error>(self, s: &str) -> Result<Self::Value, E> {
+            Ok(Some(s.to_string()))
+        }
+        fn visit_string<E: Error>(self, s: String) -> Result<Self::Value, E> {
+            Ok(Some(s))
+        }
+        fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+            while a.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+            while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    d.deserialize_any(Text)
+}
+
+/// The light sensors in a list of entities, read one entity at a time so only
+/// the sensors are kept, however many other entities Home Assistant has.
+struct LuxSensors(Vec<HaState>);
+
+impl<'de> Deserialize<'de> for LuxSensors {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct List;
+        impl<'de> serde::de::Visitor<'de> for List {
+            type Value = LuxSensors;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of entities")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<LuxSensors, A::Error> {
+                let mut found = Vec::new();
+                while let Some(s) = a.next_element::<HaState>()? {
+                    if s.is_lux_sensor() && found.len() < 1000 {
+                        found.push(s);
+                    }
+                }
+                Ok(LuxSensors(found))
+            }
+        }
+        d.deserialize_seq(List)
+    }
+}
+
 fn read_ha(agent: &ureq::Agent, conf: &Config, token: &str) -> Result<Reading, String> {
     if conf.lux_entity.is_empty() {
         return Err("no Home Assistant sensor chosen".into());
     }
-    let v: Value = ha_get(agent, conf, token, &format!("/api/states/{}", conf.lux_entity))
-        .map_err(|e| if e.starts_with("not found") { format!("Home Assistant has no {}", conf.lux_entity) } else { e })?
-        .into_json()
-        .map_err(|e| format!("unexpected answer from Home Assistant: {e}"))?;
-    let state = v.get("state").and_then(Value::as_str).unwrap_or("");
-    let lux = state.parse::<f64>().map_err(|_| format!("the sensor reads {:?}", clean_text(state, 30)))?;
+    let resp = ha_get(agent, conf, token, &format!("/api/states/{}", conf.lux_entity))
+        .map_err(|e| if e.starts_with("not found") { format!("Home Assistant has no {}", conf.lux_entity) } else { e })?;
+    let state = ha_json::<HaState>(resp.into_reader(), HA_STATE_LIMIT)?.state.unwrap_or_default();
+    let lux = state.parse::<f64>().map_err(|_| format!("the sensor reads {:?}", clean_text(&state, 30)))?;
     Ok(Reading { lux: lux.max(0.0), from: conf.lux_entity.clone() })
 }
 
 /// Light sensors in Home Assistant: anything measuring illuminance.
 fn ha_sensors(agent: &ureq::Agent, conf: &Config, token: &str) -> Result<Vec<Value>, String> {
-    let resp = ha_get(agent, conf, token, "/api/states")?;
-    let v: Value = serde_json::from_reader(resp.into_reader().take(32 << 20))
-        .map_err(|e| format!("unexpected answer from Home Assistant: {e}"))?;
-    let states = v.as_array().ok_or("unexpected answer from Home Assistant")?;
-    let mut out: Vec<Value> = states
-        .iter()
-        .filter_map(|s| {
-            let id = s["entity_id"].as_str().filter(|id| valid_entity(id))?;
-            let a = &s["attributes"];
-            let lux_like = a["device_class"].as_str() == Some("illuminance")
-                || matches!(a["unit_of_measurement"].as_str(), Some("lx" | "lux"));
-            if !lux_like {
-                return None;
-            }
-            let lux = s["state"].as_str().and_then(|x| x.parse::<f64>().ok());
-            Some(json!({"entity_id": id, "name": clean_text(a["friendly_name"].as_str().unwrap_or(id), 60), "lux": lux}))
+    sensor_list(ha_get(agent, conf, token, "/api/states")?.into_reader())
+}
+
+fn sensor_list(body: impl Read) -> Result<Vec<Value>, String> {
+    let LuxSensors(found) = ha_json(body, HA_STATES_LIMIT)?;
+    let mut out: Vec<Value> = found
+        .into_iter()
+        .map(|s| {
+            let id = s.entity_id.unwrap_or_default();
+            let name = clean_text(s.attributes.friendly_name.as_deref().unwrap_or(&id), 60);
+            let lux = s.state.and_then(|x| x.parse::<f64>().ok());
+            json!({"entity_id": id, "name": name, "lux": lux})
         })
         .collect();
     out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -1648,6 +1763,33 @@ mod tests {
         assert_eq!(parse_setting("max_brightness", "77", &c).unwrap(), 77);
         assert_eq!(parse_setting("show_level", "off", &c).unwrap(), false);
         assert!(parse_setting("nope", "1", &c).is_err());
+    }
+
+    #[test]
+    fn reads_home_assistant_answers_within_limits() {
+        // A sensor's answer: only the state is kept, odd attribute types are fine
+        let one = r#"{"entity_id":"sensor.desk_lux","state":"266","attributes":{"friendly_name":5,"extra":[1,{"a":null}]}}"#;
+        let s: HaState = ha_json(one.as_bytes(), HA_STATE_LIMIT).unwrap();
+        assert_eq!(s.state.as_deref(), Some("266"));
+        assert_eq!(s.attributes.friendly_name, None);
+        // An answer over the limit is refused, not read into memory
+        let huge = format!(r#"{{"state":"1","attributes":{{"x":"{}"}}}}"#, "a".repeat(HA_STATE_LIMIT as usize));
+        assert!(ha_json::<HaState>(huge.as_bytes(), HA_STATE_LIMIT).unwrap_err().contains("over 64 KB"));
+        assert!(ha_json::<HaState>(b"{not json".as_slice(), HA_STATE_LIMIT).unwrap_err().starts_with("unexpected"));
+        // The list keeps only valid light sensors, sorted by name
+        let list = r#"[
+            {"entity_id":"light.desk","state":"on","attributes":{"friendly_name":"Desk lamp"}},
+            {"entity_id":"sensor.b","state":"12.5","attributes":{"device_class":"illuminance","friendly_name":"Hall"}},
+            {"entity_id":"sensor.a","state":"unavailable","attributes":{"unit_of_measurement":"lx"}},
+            {"entity_id":"sensor.Bad Id","state":"1","attributes":{"unit_of_measurement":"lx"}},
+            {"entity_id":"sensor.c","state":"3","attributes":{"device_class":7,"forecast":[{"t":1}]}}
+        ]"#;
+        let found = sensor_list(list.as_bytes()).unwrap();
+        assert_eq!(found, vec![
+            json!({"entity_id": "sensor.b", "name": "Hall", "lux": 12.5}),
+            json!({"entity_id": "sensor.a", "name": "sensor.a", "lux": null}),
+        ]);
+        assert!(sensor_list(br#"{"state":"1"}"#.as_slice()).unwrap_err().starts_with("unexpected"));
     }
 
     #[test]
